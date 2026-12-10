@@ -1,189 +1,577 @@
-"""SIITec GPU bridge, our side: run OWLv2 on a friend's NVIDIA GPU over SSH (through Tailscale) and bring the
-candidates back, so my_filter, sweeps and scoring keep running here on the CPU.
-The friend sets up their machine with friend/SIITEC_GPU_BRIDGE.bat (menu 1) and sends us its Tailscale IP.
-Needs $SIITEC_WORK (picture sets, analysis/) and $SIITEC_ORG (the organizer's round1 repo with siitec_owl.py).
+"""SIITec GPU Bridge, our side: run jobs on friends' NVIDIA machines over SSH (through Tailscale), keep their Python env
+identical to ours, and turn every error or warning there into an issue with a fix.
 
-usage: python bridge.py                          menu
-       python bridge.py connect 100.x.y.z         save the address as SSH host 'siitec-gpu', then check it
-       python bridge.py check                     GPU, Python and torch on the friend's machine
-       python bridge.py install                   Python + torch there, the organizer code and the picture sets (once)
-       python bridge.py cands FOLDER [--sets train,rot,var] [--modes fp32,fp16]
-                                                  OWLv2 candidates for FOLDER/prompts.txt, copied into $SIITEC_WORK/analysis
-       python bridge.py run "POWERSHELL COMMAND"  one command there
-       python bridge.py push LOCAL [REMOTE]  |  pull REMOTE [LOCAL]  |  shell"""
-import base64, hashlib, json, os, shutil, subprocess, sys, tempfile, zipfile
+A machine is a name and an address: a friend's Tailscale IP, or 'local' for this computer. On each machine the work
+happens in remote/agent.ps1 under one root folder (~\\siitec there, ~\\siitec-local here).
+
+usage: python bridge.py machines | add NAME IP | remove NAME
+       python bridge.py doctor NAME                 health check, printed as issues
+       python bridge.py env NAME [--rebuild]        make NAME's env match the venv in the settings
+       python bridge.py job NAME FOLDER "COMMAND" [--pull out]
+       python bridge.py fix NAME FIX                one of: """
+import base64, datetime, hashlib, json, os, re, shutil, subprocess, sys, tarfile, tempfile, time, uuid
+from dataclasses import dataclass, field
 from pathlib import Path
 
-HOST = "siitec-gpu"
 HERE = Path(__file__).resolve().parent
+AGENT = HERE / "remote" / "agent.ps1"
+FINGERPRINT = HERE / "remote" / "fingerprint.py"
 KEY = Path.home() / ".ssh" / "siitec_gpu_ed25519"
 SSH_CONFIG = Path.home() / ".ssh" / "config"
-WORK = Path(os.environ.get("SIITEC_WORK", "C:/Users/zcban/siitec-work"))
-ORG = Path(os.environ.get("SIITEC_ORG", "C:/Users/zcban/siitec-org"))
-SETS = ("train", "rot", "var")
+SETTINGS = Path.home() / ".siitec_bridge.json"
+LOCAL_ROOT = Path.home() / "siitec-local"   # not under AppData: Store Python virtualizes writes there, PowerShell would not see them
 WIN_SSH = Path(os.environ.get("WINDIR", "C:/Windows")) / "System32" / "OpenSSH"
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+SKIP_DIRS = {".git", "__pycache__", ".venv", "venv", "node_modules", ".ipynb_checkpoints", ".mypy_cache", ".pytest_cache"}
+TORCH_PKGS = ("torch", "torchvision", "torchaudio")
+
+
+class BridgeError(Exception):
+    pass
 
 
 def tool(name):
     p = WIN_SSH / f"{name}.exe"
-    return str(p) if p.exists() else (shutil.which(name) or sys.exit(f"{name} not found: install the Windows OpenSSH client"))
+    if p.exists():
+        return str(p)
+    found = shutil.which(name)
+    if not found:
+        raise BridgeError(f"ไม่พบ {name}: ต้องมี OpenSSH Client ของ Windows")
+    return found
 
 
-def ssh(*cmd, check=True, interactive=False):
-    args = [tool("ssh")] + (["-t"] if interactive else ["-o", "BatchMode=yes"]) + [HOST] + list(cmd)
-    r = subprocess.run(args)
-    if check and r.returncode != 0:
-        sys.exit(f"remote command failed ({r.returncode})" + ("" if "-EncodedCommand" in cmd else f": {' '.join(cmd)}"))
-    return r.returncode
+# ---------------------------------------------------------------- settings and machines
+
+@dataclass(frozen=True)
+class Machine:
+    name: str
+    ip: str
+
+    @property
+    def local(self):
+        return self.ip.strip().lower() == "local"
+
+    @property
+    def host(self):
+        return f"siitec-{self.name}"
 
 
-def ps(command, check=True):
-    # the remote login shell is cmd.exe, which would split on & | < >, so the command travels base64-encoded
-    enc = base64.b64encode(("$ProgressPreference = 'SilentlyContinue'; " + command).encode("utf-16-le")).decode()
-    return ssh("powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", enc, check=check)
+def load_settings():
+    s = {"machines": [], "venv": str(Path.home() / "siitec-venv-gpu"), "runs": str(Path.home() / "siitec-runs"),
+         "jobs": [], "job": {"folder": "", "command": "python main.py", "pull": "out", "split": False}}
+    if SETTINGS.exists():
+        try:
+            saved = json.loads(SETTINGS.read_text(encoding="utf-8"))
+            s.update({k: v for k, v in saved.items() if k in s})
+        except (json.JSONDecodeError, OSError):
+            pass
+    return s
 
 
-def scp(src, dst, recursive=False):
-    args = [tool("scp"), "-o", "BatchMode=yes", "-q"] + (["-r"] if recursive else []) + [str(src), str(dst)]
-    if subprocess.run(args).returncode != 0:
-        sys.exit(f"copy failed: {src} -> {dst}")
+def save_settings(s):
+    SETTINGS.write_text(json.dumps(s, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
-def remote_mkdir(*dirs):
-    ps("; ".join(f"New-Item -ItemType Directory -Force (Join-Path $HOME '{d}') | Out-Null" for d in dirs))
+def machines(s=None):
+    return [Machine(m["name"], m["ip"]) for m in (s or load_settings())["machines"]]
 
 
-def connect(address):
-    if not KEY.exists():
-        sys.exit(f"no key at {KEY}")
-    if not address or " " in address:
-        sys.exit("give the friend's Tailscale IP, e.g. 100.101.102.103")
-    block = (f"# siitec-bridge begin\nHost {HOST}\n    HostName {address}\n    User siitec\n    IdentityFile {KEY.as_posix()}\n"
-             f"    IdentitiesOnly yes\n    StrictHostKeyChecking accept-new\n    ServerAliveInterval 30\n# siitec-bridge end\n")
+def find_machine(name, s=None):
+    for m in machines(s):
+        if m.name == name:
+            return m
+    raise BridgeError(f"ไม่มีเครื่องชื่อ {name}")
+
+
+def check_name(name):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,24}", name or ""):
+        raise BridgeError("ชื่อเครื่องใช้ได้แค่ a-z 0-9 _ - ยาวไม่เกิน 24 ตัว")
+
+
+def write_ssh_config(ms):
+    """one marker block holding a Host entry per remote machine; rewritten whole, so it never goes stale"""
     text = SSH_CONFIG.read_text(encoding="utf-8") if SSH_CONFIG.exists() else ""
-    start, end = text.find("# siitec-bridge begin"), text.find("# siitec-bridge end")
-    if start >= 0 and end > start:
-        text = text[:start] + text[end + len("# siitec-bridge end\n"):]
+    text = re.sub(r"# siitec-bridge begin.*?# siitec-bridge end\n?", "", text, flags=re.S)
+    hosts = "".join(f"Host {m.host}\n    HostName {m.ip.strip()}\n    User siitec\n    IdentityFile {KEY.as_posix()}\n"
+                    f"    IdentitiesOnly yes\n    StrictHostKeyChecking accept-new\n    ServerAliveInterval 30\n"
+                    f"    ConnectTimeout 10\n" for m in ms if not m.local and m.ip.strip())
+    block = f"# siitec-bridge begin\n{hosts}# siitec-bridge end\n" if hosts else ""
     SSH_CONFIG.parent.mkdir(exist_ok=True)
-    SSH_CONFIG.write_text(block + text, encoding="utf-8")
-    print(f"saved host {HOST} -> {address} in {SSH_CONFIG}")
-    check()
+    SSH_CONFIG.write_text(block + text.lstrip("\n"), encoding="utf-8")
 
 
-def check():
-    ps("whoami; nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader; "
-       "$py = Join-Path $HOME 'siitec\\python\\python.exe'; "
-       "if (Test-Path $py) { & $py -c \"import torch; ok = torch.cuda.is_available(); print('torch', torch.__version__, 'cuda', ok, torch.cuda.get_device_name(0) if ok else '')\" } "
-       "else { 'Python not installed yet: run  python bridge.py install' }")
+def set_machines(s, ms):
+    s["machines"] = [{"name": m.name, "ip": m.ip.strip()} for m in ms]
+    save_settings(s)
+    write_ssh_config(ms)
 
 
-def install():
-    remote_mkdir("siitec/tools", "siitec/org", "siitec/prompts", "siitec/out")
-    for f in (HERE / "remote").iterdir():
-        scp(f, f"{HOST}:siitec/tools/{f.name}")
-    for f in ("siitec_owl.py", "siitec_ui.py"):
-        scp(ORG / f, f"{HOST}:siitec/org/{f}")
-    with tempfile.TemporaryDirectory() as tmp:
-        z = Path(tmp) / "sets.zip"
-        with zipfile.ZipFile(z, "w", zipfile.ZIP_STORED) as zf:
-            for s in SETS:
-                d = WORK / f"siitec_round1_{s}"
-                for p in d.rglob("*"):
-                    if p.is_file():
-                        zf.write(p, p.relative_to(WORK))
-        print(f"uploading picture sets ({z.stat().st_size / 1e6:.0f} MB)")
-        scp(z, f"{HOST}:siitec/sets.zip")
-    ssh("powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "siitec/tools/remote_install.ps1")
+# ---------------------------------------------------------------- talking to a machine
+
+@dataclass
+class AgentResult:
+    code: int
+    data: dict = None
+    error: str = ""
+    flags: list = field(default_factory=list)
 
 
-def prompts_tag(folder):
-    return hashlib.sha1((folder / "prompts.txt").read_bytes().replace(b"\r\n", b"\n")).hexdigest()[:10]
+def _stream(args, on_line):
+    p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
+    for raw in iter(p.stdout.readline, b""):
+        on_line(raw.decode("utf-8", "replace").rstrip("\r\n"))
+    return p.wait()
 
 
-def place(src, dst):
-    """copy into analysis/ for offline_sim.py / test_set.py, but never over candidates that are already there"""
-    if dst.exists():
-        print(f"  kept the existing {dst.name} (the friend's copy stays in {src.parent})")
+SSH_FAIL = [(r"Could not resolve hostname|Name or service not known", "หาเครื่องไม่เจอ: ตรวจ IP และ Tailscale ฝั่งเราว่าเปิดอยู่"),
+            (r"timed out", "ต่อไม่ติด: เครื่องเพื่อนปิด หลับ หรือ Tailscale ไม่ได้เปิด"),
+            (r"Connection refused", "เครื่องเพื่อนไม่ได้เปิด SSH: เพื่อนอาจกดหยุดชั่วคราว"),
+            (r"Permission denied", "เครื่องเพื่อนไม่รับกุญแจเรา: ให้เพื่อนกดติดตั้งอีกครั้ง หรือ user siitec ถูกปิดอยู่"),
+            (r"Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED", "กุญแจเครื่องเพื่อนเปลี่ยน (ลง Windows ใหม่?): ลบบรรทัดของ IP นั้นใน ~/.ssh/known_hosts")]
+
+
+def ssh_problem(text):
+    for pat, msg in SSH_FAIL:
+        if re.search(pat, text, re.I):
+            return msg
+    return ""
+
+
+_ready = set()
+
+
+def ensure_agent(m):
+    if m in _ready:
+        return
+    if m.local:
+        (LOCAL_ROOT / "bin").mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(FINGERPRINT, LOCAL_ROOT / "bin" / "fingerprint.py")
     else:
-        shutil.copyfile(src, dst)
-        print(f"  -> {dst}")
+        r = subprocess.run([tool("ssh"), "-o", "BatchMode=yes", m.host, "if not exist siitec\\bin mkdir siitec\\bin"],
+                           capture_output=True, stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
+        if r.returncode != 0:
+            err = r.stderr.decode("utf-8", "replace")
+            raise BridgeError(ssh_problem(err) or f"ssh ล้มเหลว: {err.strip()[-300:]}")
+        scp_to(m, [AGENT, FINGERPRINT], "bin/")
+    _ready.add(m)
 
 
-def cands(folder, sets="train,rot,var", modes="fp32,fp16"):
+def agent(m, action, on_line=print, id="", env="", cmd="", arg=""):
+    ensure_agent(m)
+    args = ["-Action", action]
+    for flag, v in (("-Id", id), ("-EnvId", env), ("-Arg", arg)):
+        if v:
+            args += [flag, v]
+    if cmd:
+        args += ["-Cmd64", base64.b64encode(cmd.encode("utf-8")).decode()]
+    if m.local:
+        full = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(AGENT), "-Root", str(LOCAL_ROOT)] + args
+    else:
+        full = [tool("ssh"), "-o", "BatchMode=yes", m.host, "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                "-File", "siitec/bin/agent.ps1"] + args
+    res = AgentResult(0)
+    tail = []
+
+    def line(l):
+        if l.startswith("@@JSON "):
+            res.data = json.loads(l[7:])
+        elif l.startswith("@@ERROR "):
+            res.error = l[8:]
+        elif l.startswith("@@"):
+            res.flags.append(l[2:])
+        else:
+            tail.append(l)
+            del tail[:-20]
+            on_line(l)
+    res.code = _stream(full, line)
+    if res.code == 255 and not m.local and not res.error:
+        res.error = ssh_problem("\n".join(tail)) or "การเชื่อมต่อ SSH หลุด"
+    return res
+
+
+def scp_to(m, files, rel_dir):
+    if m.local:
+        d = LOCAL_ROOT / rel_dir
+        d.mkdir(parents=True, exist_ok=True)
+        for f in files:
+            shutil.copyfile(f, d / Path(f).name)
+        return
+    r = subprocess.run([tool("scp"), "-o", "BatchMode=yes", "-q"] + [str(f) for f in files] + [f"{m.host}:siitec/{rel_dir}"],
+                       capture_output=True, stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
+    if r.returncode != 0:
+        err = r.stderr.decode("utf-8", "replace")
+        raise BridgeError(ssh_problem(err) or f"ส่งไฟล์ไม่สำเร็จ: {err.strip()[-300:]}")
+
+
+def scp_from(m, rel, dest_dir):
+    """copy a remote file or folder into dest_dir; False if it does not exist"""
+    dest_dir = Path(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    if m.local:
+        src = LOCAL_ROOT / rel
+        if src.is_dir():
+            shutil.copytree(src, dest_dir / src.name, dirs_exist_ok=True)
+        elif src.exists():
+            shutil.copyfile(src, dest_dir / src.name)
+        else:
+            return False
+        return True
+    r = subprocess.run([tool("scp"), "-o", "BatchMode=yes", "-q", "-r", f"{m.host}:siitec/{rel}", str(dest_dir)],
+                       capture_output=True, stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
+    return r.returncode == 0
+
+
+def open_shell(m):
+    if m.local:
+        subprocess.Popen(["powershell", "-NoLogo", "-NoExit", "-Command", f"Set-Location '{LOCAL_ROOT}'"],
+                         creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+    else:
+        subprocess.Popen([tool("ssh"), "-t", m.host, "powershell", "-NoLogo"], creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+
+
+# ---------------------------------------------------------------- env lock (our venv is the template)
+
+@dataclass
+class Lock:
+    python: str
+    packages: list
+    torch: list
+    backend: str
+    skipped: list
+    hash: str
+    venv: str
+
+
+def export_lock(venv):
+    py = Path(venv) / "Scripts" / "python.exe"
+    if not py.exists():
+        raise BridgeError(f"ไม่พบ venv ที่ {venv} (ต้องมี Scripts\\python.exe)")
+    run = lambda *a: subprocess.run([str(py), *a], capture_output=True, text=True, creationflags=NO_WINDOW)
+    ver = run("-c", "import sys; print('%d.%d.%d' % sys.version_info[:3])").stdout.strip()
+    r = run("-m", "pip", "freeze", "--exclude-editable")
+    if r.returncode != 0:
+        uv = shutil.which("uv")
+        if not uv:
+            raise BridgeError("venv นี้ไม่มี pip และไม่มี uv บนเครื่องเรา")
+        r = subprocess.run([uv, "pip", "freeze", "--python", str(py)], capture_output=True, text=True, creationflags=NO_WINDOW)
+    packages, torch, skipped, backend = [], [], [], "cpu"
+    for line in r.stdout.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("-e") or " @ " in line:
+            skipped.append(line)
+            continue
+        name = re.split(r"[=<>!~ \[]", line, maxsplit=1)[0].lower()
+        if name == "pip":
+            continue
+        if name in TORCH_PKGS:
+            version, _, local = line.split("==", 1)[1].partition("+")
+            torch.append(f"{name}=={version}")
+            if local.startswith("cu"):
+                backend = local
+        else:
+            packages.append(line)
+    digest = hashlib.sha1("\n".join([ver, backend] + sorted(packages) + sorted(torch)).encode()).hexdigest()[:12]
+    return Lock(ver, packages, torch, backend if torch else "", skipped, digest, str(venv))
+
+
+def env_sync(m, lock, on_line=print, rebuild=False):
+    if rebuild:
+        agent(m, "env-remove", on_line, id=lock.hash)
+    with tempfile.TemporaryDirectory() as tmp:
+        files = [Path(tmp) / f"{lock.hash}.txt"]
+        files[0].write_text("\n".join(lock.packages) + "\n", encoding="utf-8")
+        if lock.torch:
+            files.append(Path(tmp) / f"{lock.hash}.torch.txt")
+            files[1].write_text(f"#backend={lock.backend}\n" + "\n".join(lock.torch) + "\n", encoding="utf-8")
+        scp_to(m, files, "locks/")
+    for s in lock.skipped:
+        on_line(f"ข้าม (ติดตั้งจากไฟล์หรือ git ก๊อปไปไม่ได้): {s}")
+    r = agent(m, "env-sync", on_line, id=lock.hash, arg=lock.python)
+    if r.code != 0:
+        raise BridgeError(r.error or f"ซิงก์ env ไม่สำเร็จ (code {r.code})")
+
+
+# ---------------------------------------------------------------- issues: every error or warning becomes one, with a fix
+
+@dataclass
+class Issue:
+    machine: str
+    level: str          # error | warn
+    title: str
+    fix: str = None     # key of FIXES
+    detail: str = ""
+    count: int = 1
+
+    @property
+    def key(self):
+        return (self.machine, self.title)
+
+
+# first match wins: specific causes before the generic exception / warning lines
+RULES = [
+    (r"CUDA out of memory|OutOfMemoryError", "error", "หน่วยความจำ GPU ไม่พอ (CUDA out of memory)", "vram"),
+    (r"No module named '([^']+)'", "error", "env ไม่มีแพ็กเกจ {0}", "env-sync"),
+    (r"DLL load failed|WinError 126|The specified module could not be found", "error", "โหลด DLL ไม่ได้ (มักขาด Visual C++ Runtime)", "admin:vcredist"),
+    (r"driver version is insufficient|NVIDIA driver on your system is too old|found no NVIDIA driver", "error", "ไดรเวอร์ NVIDIA ไม่เข้ากับ torch ชุดนี้", "env-sync"),
+    (r"no kernel image is available|not compatible with the current PyTorch installation", "error", "torch ชุดนี้ไม่รองรับการ์ดรุ่นนี้", "env-sync"),
+    (r"No space left on device|Errno 28|not enough space on the disk", "error", "ดิสก์เต็ม", "clean"),
+    (r"Filename too long|WinError 206|path too long", "error", "path ยาวเกินที่ Windows รับ", "admin:longpaths"),
+    (r"is not recognized as an internal or external command", "error", "ไม่พบคำสั่ง: {line}", "env-sync"),
+    (r"Max retries exceeded|getaddrinfo failed|ConnectTimeout|Connection reset", "warn", "เครื่องนี้ต่อเน็ตไม่ได้หรือหลุด", None),
+    (r"PermissionError|Access is denied", "error", "ไม่มีสิทธิ์เข้าไฟล์หรือโฟลเดอร์ (user siitec ไม่ใช่ admin)", None),
+    (r"^(?:[\w.]+\.)?(\w*(?:Error|Exception)): ?(.*)$", "error", "{0}: {1}", None),
+    (r"\b(\w*Warning): (.*)$", "warn", "{0}: {1}", None),
+]
+RULES = [(re.compile(p), lvl, title, fix) for p, lvl, title, fix in RULES]
+
+
+def classify(line):
+    s = line.strip()
+    for rx, lvl, title, fix in RULES:
+        mt = rx.search(s)
+        if mt:
+            return lvl, title.format(*[(g or "")[:120] for g in mt.groups()], line=s[:120]), fix
+    return None
+
+
+class IssueWatcher:
+    def __init__(self, machine, on_issue=lambda i: None):
+        self.machine, self.on_issue, self.issues = machine, on_issue, {}
+
+    def add(self, level, title, fix=None, detail=""):
+        key = (self.machine, title)
+        if key in self.issues:
+            self.issues[key].count += 1
+        else:
+            self.issues[key] = Issue(self.machine, level, title, fix, detail)
+        self.on_issue(self.issues[key])
+
+    def feed(self, line):
+        r = classify(line)
+        if r:
+            self.add(*r, detail=line.strip()[:300])
+
+    def finish(self, code):
+        if code not in (0, None) and not any(i.level == "error" for i in self.issues.values()):
+            self.add("error", f"งานจบด้วย exit code {code}", None)
+
+
+def doctor(m, lock=None, on_line=print):
+    """(info, issues) for a machine: GPU, VRAM, disk, network, env, the friend window"""
+    r = agent(m, "doctor", on_line)
+    if r.code != 0 or not r.data:
+        return None, [Issue(m.name, "error", r.error or "ตรวจเครื่องไม่ได้", None)]
+    d, out = r.data, []
+    add = lambda lvl, title, fix=None: out.append(Issue(m.name, lvl, title, fix))
+    if not d["gpus"]:
+        add("error", "ไม่พบการ์ด NVIDIA หรือยังไม่ได้ลงไดรเวอร์", "admin:driver")
+    for g in d["gpus"]:
+        free = g["mem_total"] - g["mem_used"]
+        if g["mem_used"] > 1024 and not any(j.get("alive") for j in d["jobs"]):
+            names = ", ".join(sorted({p["name"] for p in d["gpu_procs"]})) or "โปรแกรมอื่น"
+            add("warn", f"VRAM ถูกใช้อยู่ {g['mem_used']} MB (เหลือ {free} MB) โดย {names}", "vram")
+        if g["temp"] >= 85:
+            add("warn", f"GPU ร้อน {g['temp']}°C", None)
+    if d["disk_free_gb"] < 5:
+        add("error", f"ดิสก์เหลือ {d['disk_free_gb']} GB", "clean")
+    elif d["disk_free_gb"] < 15:
+        add("warn", f"ดิสก์เหลือ {d['disk_free_gb']} GB (env ที่มี torch ใช้ราว 6 GB)", "clean")
+    if d["ram_free_gb"] < 1:
+        add("warn", f"RAM ว่างเหลือ {d['ram_free_gb']} GB จาก {d['ram_total_gb']} GB", None)
+    if not (d["net"]["pypi"] and d["net"]["wheels"]):
+        add("warn", "เข้า PyPI ไม่ได้: ซิงก์ env ผ่านเน็ตเครื่องนี้ไม่ได้", None)
+    if not d["net"]["hf"]:
+        add("warn", "เข้า Hugging Face ไม่ได้: โหลดน้ำหนักโมเดลไม่ได้", None)
+    if lock:
+        env = next((e for e in d["envs"] if e["hash"] == lock.hash), None)
+        if not env or not env["ready"]:
+            add("warn", "env ยังไม่ตรงกับ venv ของเรา", "env-sync")
+        elif lock.backend.startswith("cu") and not env["cuda"]:
+            add("error", "torch ใน env มองไม่เห็น GPU", "env-sync")
+    for j in d["jobs"]:
+        if j["state"] == "running" and not j["alive"]:
+            add("warn", f"งาน {j['id']} หยุดกลางทาง (การเชื่อมต่อหลุดหรือเครื่องรีสตาร์ต)", None)
+    if not m.local and not d["admin_channel"]:
+        add("warn", "หน้าต่างฝั่งเพื่อนเป็นเวอร์ชันเก่า ส่งคำขอ admin ไม่ได้: ให้เพื่อนโหลด .bat ใหม่แล้วกดติดตั้งอีกครั้ง", None)
+    if not d["tar"]:
+        add("error", "เครื่องนี้ไม่มี tar (Windows เก่ากว่า 10 รุ่น 1803)", None)
+    return d, out
+
+
+# ---------------------------------------------------------------- jobs
+
+@dataclass
+class JobResult:
+    id: str
+    code: int
+    local_dir: Path
+    issues: list
+
+
+def pack(folder, dest):
     folder = Path(folder).resolve()
-    tag = prompts_tag(folder)
-    name = f"{folder.name}_{tag}"
-    remote_mkdir(f"siitec/prompts/{name}")
-    scp(folder / "prompts.txt", f"{HOST}:siitec/prompts/{name}/prompts.txt")
-    ssh("powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "siitec/tools/remote_cands.ps1",
-        "-Name", name, "-Sets", sets, "-Modes", modes)
-    local = WORK / "analysis" / "remote" / name
-    local.mkdir(parents=True, exist_ok=True)
-    for s in sets.split(","):
-        for m in modes.split(","):
-            f = f"{s}{'_16' if m == 'fp16' else ''}.json"
-            scp(f"{HOST}:siitec/out/{name}/{f}", local / f)
-    analysis = WORK / "analysis"
-    for suf in ["" if m == "fp32" else "_16" for m in modes.split(",")]:
-        parts = [local / f"{s}{suf}.json" for s in ("train", "rot")]
-        if all(p.exists() for p in parts):
-            merged = {}
-            for p in parts:
-                merged.update(json.load(open(p)))
-            m = local / f"cands_{tag}{suf}.json"
-            json.dump(merged, open(m, "w"))
-            place(m, analysis / f"cands_{tag}{suf}.json")
-        if (local / f"var{suf}.json").exists():
-            place(local / f"var{suf}.json", analysis / f"var_cands_{tag}{suf}.json")
-    print(f"done. score in the team repo with:  python round1/tools/offline_sim.py {folder}")
-    print(f"                                 and:  python round1/tools/test_set.py {WORK / 'siitec_round1_var'} {analysis / f'var_cands_{tag}.json'} {folder}")
+
+    def keep(ti):
+        return None if set(Path(ti.name).parts) & SKIP_DIRS else ti
+    with tarfile.open(dest, "w:gz") as tf:
+        for p in sorted(folder.iterdir()):
+            tf.add(p, arcname=p.name, filter=keep)
+    return Path(dest).stat().st_size
 
 
-def menu():
-    items = [("connect (Tailscale IP ของเครื่องเพื่อน)", lambda: connect(input("IP: ").strip())),
-             ("check (ดู GPU เครื่องเพื่อน)", check),
-             ("install (ลง Python + torch + ภาพ ครั้งแรกครั้งเดียว)", install),
-             ("cands (ให้ OWLv2 หากรอบจาก prompts.txt ของโฟลเดอร์)", lambda: cands(input("โฟลเดอร์ (มี prompts.txt): ").strip().strip('"'))),
-             ("shell (เปิด PowerShell บนเครื่องเพื่อน)", lambda: ssh("powershell", "-NoLogo", interactive=True, check=False))]
-    while True:
-        print("\n=== SIITec GPU bridge (ฝั่งเรา) ===")
-        for i, (label, _) in enumerate(items, 1):
-            print(f"  {i}  {label}")
-        print("  0  ออก")
-        c = input("เลือก: ").strip()
-        if c == "0":
-            return
-        if c.isdigit() and 1 <= int(c) <= len(items):
-            try:
-                items[int(c) - 1][1]()
-            except SystemExit as e:
-                print(e)
+def run_job(m, folder, command, pull="out", lock=None, on_line=print, on_issue=lambda i: None, index=0, count=1, runs=None):
+    folder = Path(folder)
+    if not folder.is_dir():
+        raise BridgeError(f"ไม่มีโฟลเดอร์ {folder}")
+    if pull and (Path(pull).is_absolute() or ".." in Path(pull).parts):
+        raise BridgeError("โฟลเดอร์ผลต้องเป็น path ภายในโฟลเดอร์งาน เช่น out")
+    cmd = command.replace("{i}", str(index)).replace("{n}", str(count))
+    jid = datetime.datetime.now().strftime("%m%d-%H%M%S-") + uuid.uuid4().hex[:4]
+    agent(m, "prep", on_line, id=jid)
+    with tempfile.TemporaryDirectory() as tmp:
+        bundle = Path(tmp) / "bundle.tgz"
+        size = pack(folder, bundle)
+        on_line(f"ส่งโฟลเดอร์ {folder.name} ({size / 1e6:.1f} MB) ไปเครื่อง {m.name}")
+        scp_to(m, [bundle], f"jobs/{jid}/")
+    watch = IssueWatcher(m.name, on_issue)
 
+    def line(l):
+        on_line(l)
+        watch.feed(l)
+    on_line(f"$ {cmd}")
+    r = agent(m, "job", line, id=jid, env=lock.hash if lock else "", cmd=cmd)
+    if any(f.startswith("ENV-MISSING") for f in r.flags):
+        watch.add("error", "env ยังไม่ได้สร้างบนเครื่องนี้", "env-sync")
+    if r.error:
+        watch.add("error", r.error, None)
+    if "KILLED" in r.flags:
+        watch.add("warn", "งานถูกหยุดกลางทาง", None)
+    else:
+        watch.finish(r.code)
+    local_dir = Path(runs or load_settings()["runs"]) / m.name / jid
+    scp_from(m, f"jobs/{jid}/log.txt", local_dir)
+    if pull:
+        if scp_from(m, f"jobs/{jid}/work/{Path(pull).as_posix()}", local_dir):
+            on_line(f"ดึงผลกลับมาที่ {local_dir}")
+        else:
+            watch.add("warn", f"งานไม่ได้สร้างโฟลเดอร์ผล '{pull}'", None)
+    return JobResult(jid, r.code, local_dir, list(watch.issues.values()))
+
+
+# ---------------------------------------------------------------- fixes
+
+ADMIN_FIXES = {"vcredist": "ลง Visual C++ Runtime ของ Microsoft", "longpaths": "เปิดให้ Windows รับ path ยาว",
+               "driver": "เปิดหน้าดาวน์โหลดไดรเวอร์ NVIDIA ให้เพื่อนอัปเดต", "message": "แสดงข้อความถึงเพื่อน"}
+
+
+def request_admin(m, fix, text="", on_line=print, wait=900):
+    """ask the friend's window to run one whitelisted admin fix; returns the friend's answer"""
+    if m.local:
+        raise BridgeError("เครื่องนี้คือเครื่องเรา: งานที่ต้องใช้ admin ให้ทำเองบนเครื่องนี้")
+    rid = uuid.uuid4().hex[:10]
+    r = agent(m, "request", on_line, id=rid, arg=f"{fix}:{text}")
+    if r.code != 0:
+        raise BridgeError(r.error or "ส่งคำขอไม่สำเร็จ")
+    on_line(f"ส่งคำขอ '{ADMIN_FIXES.get(fix, fix)}' แล้ว รอเพื่อนกดอนุมัติบนหน้าต่างของเขา...")
+    end = time.time() + wait
+    while time.time() < end:
+        time.sleep(5)
+        r = agent(m, "request-result", lambda l: None, id=rid)
+        if r.data and r.data.get("state") != "waiting":
+            on_line(f"เพื่อนตอบ: {r.data.get('state')}")
+            for l in (r.data.get("output") or "").splitlines()[-15:]:
+                on_line("  " + l)
+            return r.data
+    raise BridgeError("เพื่อนยังไม่ตอบคำขอภายใน 15 นาที")
+
+
+def _vram(m, lock, on_line):
+    d, _ = doctor(m, None, on_line)
+    names = ", ".join(sorted({p["name"] for p in (d or {}).get("gpu_procs", [])})) or "เกมหรือโปรแกรมที่ใช้การ์ดจอ"
+    return request_admin(m, "message", f"ทีมต้องการใช้ GPU ช่วยปิด {names} ชั่วคราวได้ไหม", on_line)
+
+
+FIXES = {
+    "env-sync": ("ซิงก์ env ให้ตรงกับ venv ของเรา", lambda m, lock, out: env_sync(m, lock, out)),
+    "env-rebuild": ("ลบ env แล้วสร้างใหม่ทั้งชุด", lambda m, lock, out: env_sync(m, lock, out, rebuild=True)),
+    "clean": ("ล้างงานเก่ากับ cache ของ uv", lambda m, lock, out: agent(m, "clean", out)),
+    "kill": ("หยุดงานของทีมที่ค้างอยู่", lambda m, lock, out: agent(m, "kill", out)),
+    "vram": ("ขอให้เพื่อนปิดโปรแกรมที่ใช้ GPU", _vram),
+    "admin:vcredist": ("ขอเพื่อน: " + ADMIN_FIXES["vcredist"], lambda m, lock, out: request_admin(m, "vcredist", "", out)),
+    "admin:longpaths": ("ขอเพื่อน: " + ADMIN_FIXES["longpaths"], lambda m, lock, out: request_admin(m, "longpaths", "", out)),
+    "admin:driver": ("ขอเพื่อน: " + ADMIN_FIXES["driver"], lambda m, lock, out: request_admin(m, "driver", "", out)),
+}
+
+
+def apply_fix(fix, m, lock, on_line=print):
+    if fix not in FIXES:
+        raise BridgeError(f"ไม่รู้จักวิธีแก้ {fix}")
+    if fix.startswith("env") and not lock:
+        raise BridgeError("ต้องเลือก venv ของเราก่อน")
+    return FIXES[fix][1](m, lock, on_line)
+
+
+# ---------------------------------------------------------------- fingerprint: same inputs, compared with our machine
+
+def fingerprint_local(venv):
+    r = subprocess.run([str(Path(venv) / "Scripts" / "python.exe"), str(FINGERPRINT)], capture_output=True, text=True, creationflags=NO_WINDOW)
+    line = next((l for l in r.stdout.splitlines() if l.startswith("@@JSON ")), None)
+    return json.loads(line[7:]) if line else {}
+
+
+def fingerprint(m, lock, on_line=print):
+    return agent(m, "fingerprint", on_line, env=lock.hash).data or {}
+
+
+def compare(ref, other):
+    """largest absolute difference per computation; None where either side could not run it"""
+    out = {}
+    for k in ("np64", "cpu32", "gpu32", "gpu16"):
+        a, b = ref.get(k), other.get(k)
+        out[k] = max(abs(x - y) for x, y in zip(a, b)) if a and b and len(a) == len(b) else None
+    return out
+
+
+# ---------------------------------------------------------------- CLI
 
 def main(argv):
-    if not argv:
-        return menu()
-    cmd, rest = argv[0], argv[1:]
-    opts = {rest[i][2:]: rest[i + 1] for i in range(len(rest) - 1) if rest[i].startswith("--")}
-    pos = [a for i, a in enumerate(rest) if not a.startswith("--") and (i == 0 or not rest[i - 1].startswith("--"))]
-    if cmd == "connect" and pos:
-        connect(pos[0])
-    elif cmd == "check":
-        check()
-    elif cmd == "install":
-        install()
-    elif cmd == "cands" and pos:
-        cands(pos[0], opts.get("sets", "train,rot,var"), opts.get("modes", "fp32,fp16"))
-    elif cmd == "run" and pos:
-        ps(" ".join(pos))
-    elif cmd == "push" and pos:
-        scp(pos[0], f"{HOST}:{pos[1] if len(pos) > 1 else 'siitec/'}", recursive=Path(pos[0]).is_dir())
-    elif cmd == "pull" and pos:
-        scp(f"{HOST}:{pos[0]}", pos[1] if len(pos) > 1 else ".", recursive=True)
-    elif cmd == "shell":
-        ssh("powershell", "-NoLogo", interactive=True, check=False)
-    else:
-        print(__doc__)
+    s = load_settings()
+    cmd, rest = (argv[0], argv[1:]) if argv else ("", [])
+    pull = "out"
+    if "--pull" in rest:
+        i = rest.index("--pull")
+        pull, rest = rest[i + 1], rest[:i] + rest[i + 2:]
+    flags = {a for a in rest if a.startswith("--")}
+    pos = [a for a in rest if not a.startswith("--")]
+    try:
+        if cmd == "machines":
+            for m in machines(s):
+                print(f"{m.name:12} {m.ip}")
+        elif cmd == "add" and len(pos) == 2:
+            check_name(pos[0])
+            set_machines(s, [m for m in machines(s) if m.name != pos[0]] + [Machine(pos[0], pos[1])])
+        elif cmd == "remove" and pos:
+            set_machines(s, [m for m in machines(s) if m.name != pos[0]])
+        elif cmd == "doctor" and pos:
+            info, issues = doctor(find_machine(pos[0], s), export_lock(s["venv"]))
+            print(json.dumps(info, ensure_ascii=False, indent=1))
+            for i in issues:
+                print(f"[{i.level}] {i.title}" + (f"   -> fix: {i.fix}" if i.fix else ""))
+        elif cmd == "env" and pos:
+            env_sync(find_machine(pos[0], s), export_lock(s["venv"]), rebuild="--rebuild" in flags)
+        elif cmd == "job" and len(pos) == 3:
+            res = run_job(find_machine(pos[0], s), pos[1], pos[2], pull, export_lock(s["venv"]))
+            for i in res.issues:
+                print(f"[{i.level}] x{i.count} {i.title}" + (f"   -> fix: {i.fix}" if i.fix else ""))
+            sys.exit(res.code)
+        elif cmd == "fix" and len(pos) == 2:
+            apply_fix(pos[1], find_machine(pos[0], s), export_lock(s["venv"]))
+        else:
+            print(__doc__ + ", ".join(FIXES))
+    except BridgeError as e:
+        sys.exit(f"ผิดพลาด: {e}")
 
 
 if __name__ == "__main__":

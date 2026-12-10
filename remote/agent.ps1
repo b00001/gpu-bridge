@@ -1,0 +1,254 @@
+# SIITec GPU Bridge agent: the one script the team runs on a machine (as user 'siitec' over SSH, or locally).
+# Everything it creates or deletes lives under -Root, uv's Python, cache and tools included.
+#   doctor                         health as one '@@JSON {...}' line
+#   prep -Id JOB                   make jobs\JOB for the bundle upload
+#   env-sync -Id HASH -Arg PYVER   build envs\HASH from locks\HASH.txt (+ locks\HASH.torch.txt), uv only
+#   env-remove -Id HASH            delete envs\HASH
+#   job -Id JOB -EnvId HASH -Cmd64 B64   unpack jobs\JOB\bundle.tgz, run the command in the env, stream and log it
+#   job-status -Id JOB             status.json and the log tail, for reattaching
+#   kill [-Id JOB]                 stop the process trees this agent started (all running jobs without -Id)
+#   clean [-Arg KEEP]              delete finished jobs except the newest KEEP (default 3) and uv's cache
+#   fingerprint -EnvId HASH          run bin\fingerprint.py in the env
+#   request -Id REQ -Arg FIX[:TEXT]    ask the friend's window to run a whitelisted admin fix (or show TEXT)
+#   request-result -Id REQ         the friend's answer, if any
+param(
+    [Parameter(Mandatory = $true)][string]$Action,
+    [string]$Root = (Join-Path $HOME 'siitec'),
+    [string]$Id = '',
+    [string]$EnvId = 'none',
+    [string]$Cmd64 = '',
+    [string]$Arg = ''
+)
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$Utf8 = New-Object Text.UTF8Encoding $false
+[Console]::OutputEncoding = $Utf8
+$Inbox = Join-Path $env:ProgramData 'siitec-bridge\inbox'
+$Results = Join-Path $env:ProgramData 'siitec-bridge\results'
+
+foreach ($d in 'bin', 'envs', 'jobs', 'locks', 'uv') { New-Item -ItemType Directory -Force (Join-Path $Root $d) | Out-Null }
+$env:UV_PYTHON_INSTALL_DIR = Join-Path $Root 'uv\python'
+$env:UV_CACHE_DIR = Join-Path $Root 'uv\cache'
+$env:UV_TOOL_DIR = Join-Path $Root 'uv\tools'
+$env:UV_PYTHON_PREFERENCE = 'only-managed'
+$env:UV_NO_PROGRESS = '1'
+$env:PYTHONUNBUFFERED = '1'
+$env:PYTHONIOENCODING = 'utf-8'
+$Uv = Join-Path $Root 'bin\uv.exe'
+$Tar = Join-Path $env:windir 'System32\tar.exe'   # Windows' bsdtar, never a Git or MSYS tar that happens to be on PATH
+
+function Out-Line([string]$s) { [Console]::Out.WriteLine($s); [Console]::Out.Flush() }
+
+# runs a command line through cmd with stderr merged, streams every line, optionally logs it and records the PID
+function Invoke-Streamed([string]$CommandLine, [string]$WorkDir = '', [string]$LogFile = '', [string]$PidFile = '') {
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName = Join-Path $env:windir 'System32\cmd.exe'
+    $psi.Arguments = '/d /s /c "' + $CommandLine + ' 2>&1"'
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.StandardOutputEncoding = $Utf8
+    $psi.CreateNoWindow = $true
+    if ($WorkDir) { $psi.WorkingDirectory = $WorkDir }
+    $p = [Diagnostics.Process]::Start($psi)
+    if ($PidFile) { [IO.File]::WriteAllText($PidFile, "$($p.Id)") }
+    $log = $null
+    if ($LogFile) { $log = New-Object IO.StreamWriter($LogFile, $true, $Utf8); $log.AutoFlush = $true }
+    while ($null -ne ($line = $p.StandardOutput.ReadLine())) {
+        Out-Line $line
+        if ($log) { $log.WriteLine($line) }
+    }
+    $p.WaitForExit()
+    if ($log) { $log.Close() }
+    $p.ExitCode
+}
+
+function Read-Json($path) { if (Test-Path $path) { [IO.File]::ReadAllText($path, $Utf8) | ConvertFrom-Json } }
+function Write-Json($path, $obj) { [IO.File]::WriteAllText($path, ($obj | ConvertTo-Json -Compress -Depth 5), $Utf8) }
+
+function Test-Alive($pidFile) {
+    if (-not (Test-Path $pidFile)) { return $false }
+    $p = Get-Process -Id ([int][IO.File]::ReadAllText($pidFile)) -ErrorAction SilentlyContinue
+    [bool]$p
+}
+
+function Install-Uv {
+    if (Test-Path $Uv) { return }
+    Out-Line 'downloading uv...'
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $zip = Join-Path $Root 'bin\uv.zip'
+    Invoke-WebRequest -UseBasicParsing 'https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip' -OutFile $zip
+    Expand-Archive $zip (Join-Path $Root 'bin') -Force
+    Remove-Item $zip
+}
+
+function Test-Port([string]$h) {
+    $c = New-Object Net.Sockets.TcpClient
+    try { $c.ConnectAsync($h, 443).Wait(3000) -and $c.Connected } catch { $false } finally { $c.Dispose() }
+}
+
+function Get-Doctor {
+    $info = [ordered]@{ agent = 2; root = $Root; user = $env:USERNAME; host = $env:COMPUTERNAME }
+    $smi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+    $gpus = @(); $procs = @(); $cuda = $null
+    if ($smi) {
+        $q = & $smi.Source --query-gpu=name,driver_version,memory.total,memory.used,temperature.gpu,utilization.gpu --format=csv,noheader,nounits 2>$null
+        foreach ($l in @($q)) {
+            $f = $l -split ',\s*'
+            if ($f.Count -ge 6) { $gpus += [ordered]@{ name = $f[0]; driver = $f[1]; mem_total = [int]$f[2]; mem_used = [int]$f[3]; temp = [int]$f[4]; util = [int]$f[5] } }
+        }
+        foreach ($l in @(& $smi.Source --query-compute-apps=pid,process_name,used_memory --format=csv,noheader,nounits 2>$null)) {
+            $f = $l -split ',\s*'
+            if ($f.Count -ge 3) { $procs += [ordered]@{ pid = $f[0]; name = (Split-Path $f[1] -Leaf); mem = $f[2] } }
+        }
+        $head = (& $smi.Source 2>$null) -join "`n"
+        if ($head -match 'CUDA (?:UMD )?Version:\s*([\d.]+)') { $cuda = $Matches[1] }
+    }
+    $info.gpus = $gpus; $info.gpu_procs = $procs; $info.cuda = $cuda
+    $drive = Get-PSDrive ((Resolve-Path $Root).Path.Substring(0, 1))
+    $info.disk_free_gb = [math]::Round($drive.Free / 1GB, 1)
+    $os = Get-CimInstance Win32_OperatingSystem
+    $info.ram_total_gb = [math]::Round($os.TotalVisibleMemorySize / 1MB, 1)
+    $info.ram_free_gb = [math]::Round($os.FreePhysicalMemory / 1MB, 1)
+    $info.uv = Test-Path $Uv
+    $envs = @()
+    foreach ($d in Get-ChildItem (Join-Path $Root 'envs') -Directory) {
+        $r = Read-Json (Join-Path $d.FullName '.siitec-ready.json')
+        $envs += [ordered]@{ hash = $d.Name; ready = [bool]$r; cuda = $(if ($r) { $r.cuda } else { $false }); torch = $(if ($r) { $r.torch } else { '' }) }
+    }
+    $info.envs = $envs
+    $jobs = @()
+    foreach ($d in Get-ChildItem (Join-Path $Root 'jobs') -Directory | Sort-Object LastWriteTime -Descending | Select-Object -First 5) {
+        $s = Read-Json (Join-Path $d.FullName 'status.json')
+        if ($s) { $jobs += [ordered]@{ id = $d.Name; state = $s.state; exit = $s.exit; alive = (Test-Alive (Join-Path $d.FullName 'pid.txt')) } }
+    }
+    $info.jobs = $jobs
+    $info.net = [ordered]@{ pypi = (Test-Port 'pypi.org'); wheels = (Test-Port 'files.pythonhosted.org'); pytorch = (Test-Port 'download.pytorch.org'); hf = (Test-Port 'huggingface.co'); github = (Test-Port 'github.com') }
+    $info.admin_channel = (Test-Path $Inbox)
+    $info.tar = Test-Path $Tar
+    $info
+}
+
+function Sync-Env {
+    $lock = Join-Path $Root "locks\$Id.txt"
+    $torchFile = Join-Path $Root "locks\$Id.torch.txt"
+    if (-not (Test-Path $lock)) { throw "no lock file $lock" }
+    $envDir = Join-Path $Root "envs\$Id"
+    $py = Join-Path $envDir 'Scripts\python.exe'
+    Install-Uv
+    if (-not (Test-Path $py)) {
+        Out-Line "Python $Arg ..."
+        if ((Invoke-Streamed "`"$Uv`" python install $Arg") -ne 0) { throw "uv could not install Python $Arg" }
+        if ((Invoke-Streamed "`"$Uv`" venv `"$envDir`" --python $Arg") -ne 0) { throw 'uv venv failed' }
+    }
+    Out-Line 'packages ...'
+    if ((Invoke-Streamed "`"$Uv`" pip install --python `"$py`" -r `"$lock`"") -ne 0) { throw 'package install failed' }
+    $torch = ''; $cudaOk = $false
+    if (Test-Path $torchFile) {
+        $lines = @(Get-Content $torchFile | Where-Object { $_ -and -not $_.StartsWith('#') })
+        $want = ((Get-Content $torchFile | Where-Object { $_ -like '#backend=*' }) -replace '#backend=', '')
+        $specs = $lines -join ' '
+        $reinstall = ($lines | ForEach-Object { '--reinstall-package ' + ($_ -split '==')[0] }) -join ' '
+        if ($want -eq 'cpu') { $tries = @('cpu') } else { $tries = @($want, 'auto', 'cu128', 'cu126', 'cu124', 'cu121', 'cu118') | Where-Object { $_ } | Select-Object -Unique }
+        foreach ($b in $tries) {
+            Out-Line "torch ($b) ..."
+            if ((Invoke-Streamed "`"$Uv`" pip install --python `"$py`" --torch-backend $b $reinstall $specs") -ne 0) { continue }
+            $torch = $b
+            if ($want -eq 'cpu') { break }
+            if ((Invoke-Streamed "`"$py`" -c `"import torch,sys; ok=torch.cuda.is_available(); print('torch', torch.__version__, 'cuda', ok); sys.exit(0 if ok else 3)`"") -eq 0) { $cudaOk = $true; break }
+            Out-Line "torch build $b does not see the GPU here, trying the next one"
+        }
+        if (-not $torch) { throw 'no torch build would install' }
+    }
+    Write-Json (Join-Path $envDir '.siitec-ready.json') ([ordered]@{ python = $Arg; torch = $torch; cuda = $cudaOk; at = (Get-Date).ToString('s') })
+    Out-Line "env $Id ready (torch: $torch, cuda: $cudaOk)"
+}
+
+function Start-Job2 {
+    $jd = Join-Path $Root "jobs\$Id"
+    $work = Join-Path $jd 'work'
+    $bundle = Join-Path $jd 'bundle.tgz'
+    if (Test-Path $bundle) {
+        New-Item -ItemType Directory -Force $work | Out-Null
+        if ((Invoke-Streamed "`"$Tar`" -xzf `"$bundle`" -C `"$work`"") -ne 0) { throw 'could not unpack the job bundle' }
+        Remove-Item $bundle
+    }
+    if (-not (Test-Path $work)) { throw "job $Id has no files" }
+    if ($EnvId -ne 'none') {
+        $envDir = Join-Path $Root "envs\$EnvId"
+        if (-not (Test-Path (Join-Path $envDir '.siitec-ready.json'))) { Out-Line "@@ENV-MISSING $EnvId"; exit 2 }
+        $env:VIRTUAL_ENV = $envDir
+        $env:PATH = (Join-Path $envDir 'Scripts') + ';' + $env:PATH
+    }
+    $cmd = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Cmd64))
+    $status = Join-Path $jd 'status.json'
+    Write-Json $status ([ordered]@{ id = $Id; cmd = $cmd; env = $EnvId; state = 'running'; started = (Get-Date).ToString('s') })
+    $code = Invoke-Streamed $cmd $work (Join-Path $jd 'log.txt') (Join-Path $jd 'pid.txt')
+    $s = Read-Json $status
+    $state = $(if ($s.state -eq 'killed') { 'killed' } elseif ($code -eq 0) { 'ok' } else { 'failed' })
+    Write-Json $status ([ordered]@{ id = $Id; cmd = $cmd; env = $EnvId; state = $state; exit = $code; started = $s.started; ended = (Get-Date).ToString('s') })
+    if ($state -eq 'killed') { Out-Line '@@KILLED' }
+    Out-Line "@@EXIT $code"
+    exit $code
+}
+
+function Stop-Jobs {
+    $dirs = @(Get-ChildItem (Join-Path $Root 'jobs') -Directory)
+    if ($Id) { $dirs = @($dirs | Where-Object { $_.Name -eq $Id }) }
+    foreach ($d in $dirs) {
+        $pf = Join-Path $d.FullName 'pid.txt'
+        if (Test-Alive $pf) {
+            $status = Join-Path $d.FullName 'status.json'
+            $s = Read-Json $status
+            if ($s) { $s.state = 'killed'; Write-Json $status $s }
+            & taskkill /T /F /PID ([IO.File]::ReadAllText($pf)) 2>&1 | Out-Null
+            Out-Line "stopped job $($d.Name)"
+        }
+    }
+}
+
+function Clear-Space {
+    $keep = $(if ($Arg) { [int]$Arg } else { 3 })
+    $before = (Get-PSDrive ((Resolve-Path $Root).Path.Substring(0, 1))).Free
+    $old = Get-ChildItem (Join-Path $Root 'jobs') -Directory | Sort-Object LastWriteTime -Descending | Select-Object -Skip $keep
+    foreach ($d in $old) {
+        if (-not (Test-Alive (Join-Path $d.FullName 'pid.txt'))) { Remove-Item $d.FullName -Recurse -Force; Out-Line "removed job $($d.Name)" }
+    }
+    if (Test-Path $Uv) { Invoke-Streamed "`"$Uv`" cache clean" | Out-Null }
+    $after = (Get-PSDrive ((Resolve-Path $Root).Path.Substring(0, 1))).Free
+    Out-Line ('freed {0:N1} GB, {1:N1} GB free now' -f (($after - $before) / 1GB), ($after / 1GB))
+}
+
+try {
+    switch ($Action) {
+        'doctor' { Out-Line ('@@JSON ' + ((Get-Doctor) | ConvertTo-Json -Compress -Depth 5)) }
+        'prep' { New-Item -ItemType Directory -Force (Join-Path $Root "jobs\$Id") | Out-Null }
+        'env-sync' { Sync-Env }
+        'env-remove' { $d = Join-Path $Root "envs\$Id"; if (Test-Path $d) { Remove-Item $d -Recurse -Force }; Out-Line "removed env $Id" }
+        'job' { Start-Job2 }
+        'job-status' {
+            $jd = Join-Path $Root "jobs\$Id"
+            Out-Line ('@@JSON ' + ([IO.File]::ReadAllText((Join-Path $jd 'status.json'), $Utf8)))
+            if (Test-Path (Join-Path $jd 'log.txt')) { Get-Content (Join-Path $jd 'log.txt') -Tail 40 -Encoding UTF8 | ForEach-Object { Out-Line $_ } }
+        }
+        'kill' { Stop-Jobs }
+        'clean' { Clear-Space }
+        'fingerprint' {
+            $py = Join-Path $Root "envs\$EnvId\Scripts\python.exe"
+            exit (Invoke-Streamed "`"$py`" `"$(Join-Path $Root 'bin\fingerprint.py')`"")
+        }
+        'request' {
+            if (-not (Test-Path $Inbox)) { throw 'the friend window has no request inbox (old version or not installed)' }
+            $fix, $text = $Arg -split ':', 2
+            Write-Json (Join-Path $Inbox "$Id.json") ([ordered]@{ id = $Id; fix = $fix; text = $text; at = (Get-Date).ToString('s') })
+            Out-Line "request $Id sent: $fix"
+        }
+        'request-result' {
+            $r = Join-Path $Results "$Id.json"
+            if (Test-Path $r) { Out-Line ('@@JSON ' + [IO.File]::ReadAllText($r, $Utf8)) } else { Out-Line '@@JSON {"state":"waiting"}' }
+        }
+        default { throw "unknown action $Action" }
+    }
+} catch {
+    Out-Line "@@ERROR $($_.Exception.Message)"
+    exit 1
+}
