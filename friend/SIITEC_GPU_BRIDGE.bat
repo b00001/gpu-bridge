@@ -266,25 +266,49 @@ function Uninstall-Bridge {
     if (-not $state) { return }
     $q = "จะลบ user '$User' และไฟล์ทั้งหมดของ user นี้ คืนค่า SSH และ firewall เดิม และลบโปรแกรมนี้กับ shortcut`n`nยืนยันไหม?"
     if ([Windows.Forms.MessageBox]::Show($q, 'ถอนการติดตั้ง', 'YesNo', 'Warning') -ne 'Yes') { return }
+    # every step runs even if one fails, and running this again picks up whatever is left
+    $left = New-Object Collections.Generic.List[string]
+    function Step($what, [scriptblock]$do) { try { & $do } catch { $left.Add($what); Add-Log "ยังลบไม่ได้: $what ($($_.Exception.Message))" } }
+
+    # end the team's SSH sessions and programs first: Windows will not delete a profile that is still in use
+    Stop-Service sshd -Force -ErrorAction SilentlyContinue
     Get-BridgeProcesses | Stop-Process -Force -ErrorAction SilentlyContinue
-    $u = Get-LocalUser -Name $User -ErrorAction SilentlyContinue
-    if ($u -and $state.user_created_by_bridge) {
-        $sid = $u.SID.Value
-        Remove-LocalUser -Name $User
-        Get-CimInstance Win32_UserProfile | Where-Object { $_.SID -eq $sid } | Remove-CimInstance
+    if ($state.user_created_by_bridge) {
+        Step "user '$User'" { if (Get-LocalUser -Name $User -ErrorAction SilentlyContinue) { Remove-LocalUser -Name $User -ErrorAction Stop } }
+        Step "โฟลเดอร์ C:\Users\$User" {
+            # the profile left behind by our user: its folder is ...\siitec and its account no longer exists
+            $known = @(Get-LocalUser | ForEach-Object { $_.SID.Value })
+            $profs = @(Get-CimInstance Win32_UserProfile | Where-Object { (Split-Path $_.LocalPath -Leaf) -eq $User -and $known -notcontains $_.SID })
+            foreach ($p in $profs) {
+                for ($i = 1; ; $i++) {
+                    try { $p | Remove-CimInstance -ErrorAction Stop; break }
+                    catch { if ($i -ge 10) { throw }; Get-BridgeProcesses | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep 3 }
+                }
+            }
+        }
     }
-    Remove-Item $KeyFile -Force -ErrorAction SilentlyContinue
-    if (Test-Path $Config) { [IO.File]::WriteAllText($Config, (Remove-ConfigBlocks ([IO.File]::ReadAllText($Config))), $Utf8) }
-    Remove-NetFirewallRule -Name $RuleName -ErrorAction SilentlyContinue
-    if ($state.default_rule_enabled_before -eq 'True') { Enable-NetFirewallRule -Name $DefRule -ErrorAction SilentlyContinue }
+    Step 'กุญแจของทีม' { Remove-Item $KeyFile -Force -ErrorAction SilentlyContinue }
+    Step 'ค่า sshd_config' { if (Test-Path $Config) { [IO.File]::WriteAllText($Config, (Remove-ConfigBlocks ([IO.File]::ReadAllText($Config))), $Utf8) } }
+    Step 'firewall rule' {
+        Remove-NetFirewallRule -Name $RuleName -ErrorAction SilentlyContinue
+        if ($state.default_rule_enabled_before -eq 'True') { Enable-NetFirewallRule -Name $DefRule -ErrorAction SilentlyContinue }
+    }
     if ($state.openssh_installed_by_bridge) {
-        Stop-Service sshd -ErrorAction SilentlyContinue
-        $cap = Get-WindowsCapability -Online -Name 'OpenSSH.Server*' | Select-Object -First 1
-        Add-Log 'กำลังถอน OpenSSH Server...'
-        Invoke-Waiting { param($n) Remove-WindowsCapability -Online -Name $n | Out-Null } $cap.Name 'ถอน OpenSSH Server'
+        Step 'OpenSSH Server' {
+            $cap = Get-WindowsCapability -Online -Name 'OpenSSH.Server*' | Select-Object -First 1
+            if ($cap.State -eq 'Installed') {
+                Add-Log 'กำลังถอน OpenSSH Server...'
+                Invoke-Waiting { param($n) Remove-WindowsCapability -Online -Name $n | Out-Null } $cap.Name 'ถอน OpenSSH Server'
+            }
+        }
     } elseif ($state.sshd_startup_before) {
-        Set-Service sshd -StartupType $state.sshd_startup_before
-        Restart-Service sshd -ErrorAction SilentlyContinue
+        Step 'OpenSSH Server เดิม' { Set-Service sshd -StartupType $state.sshd_startup_before; Restart-Service sshd -ErrorAction SilentlyContinue }
+    }
+    if ($left.Count) {
+        # keep the record of what was changed, and the latest copy of this program, so the next try can finish
+        if ($env:BRIDGE_FILE -and ((Resolve-Path $env:BRIDGE_FILE).Path -ne $AppCopy)) { Copy-Item $env:BRIDGE_FILE $AppCopy -Force -ErrorAction SilentlyContinue }
+        [Windows.Forms.MessageBox]::Show("ถอนเกือบหมดแล้ว ยังเหลือ: $($left -join ', ')`n`nรีสตาร์ทเครื่อง แล้วเปิด SIITec GPU Bridge กด 'ถอนการติดตั้ง' อีกครั้ง จะลบส่วนที่เหลือต่อ", 'ยังถอนไม่ครบ', 'OK', 'Warning') | Out-Null
+        return
     }
     $Links | ForEach-Object { Remove-Item $_ -Force -ErrorAction SilentlyContinue }
     Remove-Item $StateDir -Recurse -Force
