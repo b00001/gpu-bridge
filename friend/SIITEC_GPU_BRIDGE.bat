@@ -81,8 +81,9 @@ function Get-TailscaleIp {
     $ErrorActionPreference = 'Continue'
     $ts = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
     if (-not (Test-Path $ts)) { return $null }
-    $ip = & $ts ip -4 2>$null | Select-Object -First 1
-    if ($LASTEXITCODE -eq 0 -and $ip) { $ip.Trim() }
+    # read all output before taking the first line: Select-Object -First stops tailscale.exe early, and it then exits -1
+    $out = @(& $ts ip -4 2>$null)
+    if ($LASTEXITCODE -eq 0 -and $out.Count -and $out[0]) { $out[0].Trim() }
 }
 
 function Get-GpuText {
@@ -109,11 +110,33 @@ function Remove-ConfigBlocks([string]$text) {
     [regex]::Replace($text, '(?s)\r?\n?# siitec-bridge begin.*?# siitec-bridge end\r?\n?', "`r`n")
 }
 
-# Windows feature installs take minutes; run them in a job so the window keeps painting
-function Invoke-Waiting([scriptblock]$Block, $Arg) {
+# Windows feature installs take minutes; run them in a job so the window keeps painting, and show how far along it is
+function Invoke-Waiting([scriptblock]$Block, $Arg, [string]$Title = 'กำลังทำงาน') {
     $job = Start-Job -ScriptBlock $Block -ArgumentList $Arg
-    while ($job.State -eq 'Running') { [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 150 }
-    try { Receive-Job $job -ErrorAction Stop } finally { Remove-Job $job -Force }
+    $t0 = Get-Date; $lastLog = $t0
+    if ($progPanel) { $progPanel.Visible = $true; $progBar.Style = 'Marquee' }
+    try {
+        while ($job.State -eq 'Running') {
+            [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 150
+            if (-not $progPanel) { continue }
+            $el = (Get-Date) - $t0
+            $rec = $job.ChildJobs[0].Progress | Select-Object -Last 1
+            $pct = $(if ($rec -and $rec.PercentComplete -ge 0) { [Math]::Min(100, $rec.PercentComplete) } else { -1 })
+            $line = '{0} · ผ่านไป {1:mm\:ss}' -f $Title, $el
+            if ($pct -ge 0) {
+                $progBar.Style = 'Continuous'; $progBar.Value = $pct
+                $line += " · $pct%"
+                if ($pct -ge 3 -and $pct -lt 100) { $line += ' · เหลืออีกราว {0} นาที' -f [Math]::Ceiling($el.TotalMinutes * (100 - $pct) / $pct) }
+            } else { $line += ' · Windows ยังไม่บอกเปอร์เซ็นต์ (ปกติ 3-15 นาที ขึ้นกับเน็ต)' }
+            if ($rec -and $rec.StatusDescription) { $line += " · $($rec.StatusDescription)" }
+            $progText.Text = $line
+            if (((Get-Date) - $lastLog).TotalSeconds -ge 60) { Add-Log $line; $lastLog = Get-Date }
+        }
+        Receive-Job $job -ErrorAction Stop
+    } finally {
+        Remove-Job $job -Force
+        if ($progPanel) { $progPanel.Visible = $false }
+    }
 }
 
 function New-Shortcuts {
@@ -163,8 +186,18 @@ function Install-Bridge {
     }
 
     if ($cap.State -ne 'Installed') {
-        Add-Log 'กำลังติดตั้ง OpenSSH Server (อาจใช้เวลาหลายนาที)...'
-        Invoke-Waiting { param($n) Add-WindowsCapability -Online -Name $n | Out-Null } $cap.Name
+        # Windows installs features slowly, or only after a restart, while an update waits for one
+        $pending = (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or
+                   (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired')
+        if ($pending -and [Windows.Forms.MessageBox]::Show("Windows มีอัปเดตที่รอรีสตาร์ทอยู่ ถ้าติดตั้งตอนนี้อาจช้ามาก (เกิน 20 นาที) หรือต้องรีสตาร์ทก่อนถึงจะใช้ได้`n`nแนะนำ: รีสตาร์ทเครื่องก่อน แล้วค่อยกดติดตั้ง`n`nติดตั้งต่อเลยไหม?", 'มีอัปเดตรอรีสตาร์ท', 'YesNo', 'Warning') -ne 'Yes') { return }
+        Add-Log 'กำลังติดตั้ง OpenSSH Server (Windows โหลดจาก Windows Update ปกติ 3-15 นาที)...'
+        $null = Invoke-Waiting { param($n) Add-WindowsCapability -Online -Name $n | Select-Object -ExpandProperty RestartNeeded } $cap.Name 'ติดตั้ง OpenSSH Server'
+        Add-Log 'ติดตั้ง OpenSSH Server แล้ว'
+    }
+    if (-not (Test-Path $Sshd) -or -not (Get-Service sshd -ErrorAction SilentlyContinue)) {
+        Add-Log 'OpenSSH Server ต้องรีสตาร์ทเครื่องก่อนถึงจะใช้ได้'
+        [Windows.Forms.MessageBox]::Show("ติดตั้ง OpenSSH Server แล้ว แต่ Windows ต้องรีสตาร์ทก่อนถึงจะใช้ได้`n`nรีสตาร์ทเครื่อง แล้วเปิด SIITec GPU Bridge แล้วกด 'ติดตั้ง / ตั้งค่าใหม่' อีกครั้ง (ขั้นนี้จะไม่ต้องโหลดซ้ำ)", 'ต้องรีสตาร์ท', 'OK', 'Information') | Out-Null
+        return
     }
     Set-Service sshd -StartupType Automatic
     if (-not (Test-Path $Config)) { Start-Service sshd; Start-Sleep 2; Stop-Service sshd }
@@ -248,7 +281,7 @@ function Uninstall-Bridge {
         Stop-Service sshd -ErrorAction SilentlyContinue
         $cap = Get-WindowsCapability -Online -Name 'OpenSSH.Server*' | Select-Object -First 1
         Add-Log 'กำลังถอน OpenSSH Server...'
-        Invoke-Waiting { param($n) Remove-WindowsCapability -Online -Name $n | Out-Null } $cap.Name
+        Invoke-Waiting { param($n) Remove-WindowsCapability -Online -Name $n | Out-Null } $cap.Name 'ถอน OpenSSH Server'
     } elseif ($state.sshd_startup_before) {
         Set-Service sshd -StartupType $state.sshd_startup_before
         Restart-Service sshd -ErrorAction SilentlyContinue
@@ -316,7 +349,7 @@ function Invoke-Request($req) {
     $tmp = Join-Path $StateDir 'run'
     New-Item -ItemType Directory -Force $tmp | Out-Null
     try {
-        $out = (Invoke-Waiting $fix.code $tmp) -join "`n"
+        $out = (Invoke-Waiting $fix.code $tmp $fix.title) -join "`n"
         Add-Log "เสร็จ: $out"
         [ordered]@{ state = 'done'; output = $out }
     } catch {
@@ -417,6 +450,13 @@ foreach ($k in 'ติดตั้ง / ตั้งค่าใหม่', 'ห
     $bar.Controls.Add($btn[$k])
 }
 $grid.Controls.Add($bar, 0, 1)
+# shown only while a long step runs
+$progPanel = New-Object Windows.Forms.FlowLayoutPanel -Property @{ AutoSize = $true; Visible = $false; Margin = '0,6,0,0'; WrapContents = $false }
+$progBar = New-Object Windows.Forms.ProgressBar -Property @{ Width = 220; Height = 18; Style = 'Marquee'; MarqueeAnimationSpeed = 30; Margin = '0,2,10,0' }
+$progText = New-Object Windows.Forms.Label -Property @{ AutoSize = $true; Margin = '0,3,0,0' }
+$progPanel.Controls.AddRange(@($progBar, $progText))
+$bar.Controls.Add($progPanel)
+$bar.SetFlowBreak($btn['คัดลอกรายงานส่งทีม'], $true)
 
 $grid.Controls.Add((New-Object Windows.Forms.Label -Property @{ Text = "โปรแกรมที่ทีมรันอยู่บนเครื่องนี้ตอนนี้ (user $User)"; AutoSize = $true; Margin = '0,8,0,2' }), 0, 2)
 $list = New-Object Windows.Forms.ListView -Property @{ Dock = 'Fill'; View = 'Details'; FullRowSelect = $true }
@@ -494,6 +534,15 @@ $form.Add_Shown({
     if ($Preview -and $env:BRIDGE_PREVIEW_DIALOG_PNG) {
         $fx = $AdminFixes['vcredist']
         Show-Request "ทีมขอ: $($fx.title)" "$($fx.why)`n`nถ้ากดอนุมัติ โปรแกรมนี้จะรันโค้ดด้านล่างด้วยสิทธิ์ admin โค้ดนี้ฝังอยู่ในโปรแกรมของคุณเอง ทีมแก้ไม่ได้:" $fx.code.ToString().Trim() $true | Out-Null
+    }
+    if ($Preview -and $env:BRIDGE_PREVIEW_PROGRESS) {
+        # a fake long step that reports progress like DISM does, to check the bar and the time estimate
+        $snap = New-Object Windows.Forms.Timer -Property @{ Interval = 5000 }
+        $snap.Add_Tick({ $snap.Stop(); $form.Refresh(); $bm = New-Object Drawing.Bitmap $form.Width, $form.Height
+            $form.DrawToBitmap($bm, (New-Object Drawing.Rectangle 0, 0, $form.Width, $form.Height)); $bm.Save($env:BRIDGE_PREVIEW_PROGRESS) })
+        $snap.Start()
+        Invoke-Waiting { foreach ($i in 0..7) { Write-Progress -Activity 'Add-WindowsCapability' -Status 'Downloading' -PercentComplete ($i * 6); Start-Sleep 1 } } $null 'ติดตั้ง OpenSSH Server'
+        $form.Close(); return
     }
     if ($Preview -and $env:BRIDGE_PREVIEW_PNG) {
         $form.Refresh()
