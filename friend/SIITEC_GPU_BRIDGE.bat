@@ -39,6 +39,11 @@ $Preview   = $env:BRIDGE_PREVIEW -eq '1'
 # team requests: 'siitec' may only drop files into Inbox; answers go to Results, which it can read but not write
 $Inbox     = Join-Path $StateDir 'inbox'
 $Results   = Join-Path $StateDir 'results'
+# group chat: 'siitec' writes incoming room state/files to ChatInbox, and only reads friend's outgoing messages/files from ChatOutbox
+$ChatDir     = Join-Path $StateDir 'chat'
+$ChatInbox   = Join-Path $ChatDir 'inbox'
+$ChatOutbox  = Join-Path $ChatDir 'outbox'
+$ChatCfgFile = Join-Path $ChatDir 'config.json'
 
 # the only admin actions the team can ask for; each one runs only after the friend presses approve
 $AdminFixes = [ordered]@{
@@ -226,6 +231,7 @@ function Install-Bridge {
     icacls $StateDir /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
     New-Item -ItemType Directory -Force $Inbox, $Results | Out-Null
     icacls $Inbox /grant "${User}:(OI)(CI)M" | Out-Null
+    Ensure-ChatDirs -ForceCreate
 
     [IO.File]::WriteAllText($KeyFile, "$PubKey`n", $Utf8)
     icacls $KeyFile /inheritance:r /grant '*S-1-5-32-544:F' '*S-1-5-18:F' | Out-Null
@@ -446,17 +452,33 @@ function Copy-Report {
 
 # ---------- window ----------
 
+function Ensure-ChatDirs([switch]$ForceCreate) {
+    if (-not $ForceCreate -and -not (Get-BridgeState)) { return }
+    if (-not (Test-Path $ChatInbox) -or -not (Test-Path (Join-Path $ChatOutbox 'want'))) {
+        New-Item -ItemType Directory -Force $ChatInbox, (Join-Path $ChatInbox 'files'), $ChatOutbox, (Join-Path $ChatOutbox 'files'), (Join-Path $ChatOutbox 'want') | Out-Null
+        if (Get-LocalUser -Name $User -ErrorAction SilentlyContinue) {
+            icacls $ChatInbox /grant "${User}:(OI)(CI)M" | Out-Null
+        }
+    }
+}
+
 $font = New-Object Drawing.Font('Leelawadee UI', 10)
 $bold = New-Object Drawing.Font('Leelawadee UI', 10, [Drawing.FontStyle]::Bold)
-$form = New-Object Windows.Forms.Form -Property @{ Text = 'SIITec GPU Bridge (เครื่องที่ให้ยืม GPU)'; Size = '760,640'; MinimumSize = '640,520'; Font = $font; StartPosition = 'CenterScreen' }
+$form = New-Object Windows.Forms.Form -Property @{ Text = 'SIITec GPU Bridge (เครื่องที่ให้ยืม GPU)'; Size = '900,690'; MinimumSize = '740,560'; Font = $font; StartPosition = 'CenterScreen' }
 $form.Icon = [Drawing.Icon]::ExtractAssociatedIcon("$env:windir\System32\shell32.dll")
+
+$mainTabs = New-Object Windows.Forms.TabControl -Property @{ Dock = 'Fill'; Font = $bold }
+$tabStatus = New-Object Windows.Forms.TabPage -Property @{ Text = '🖥  สถานะเครื่อง'; Font = $font; BackColor = [Drawing.SystemColors]::Control }
+$tabChat   = New-Object Windows.Forms.TabPage -Property @{ Text = '💬  กลุ่มพูดคุย (ส่งไฟล์ได้)'; Font = $font; BackColor = [Drawing.Color]::FromArgb(49, 51, 56) }
+$mainTabs.TabPages.AddRange(@($tabStatus, $tabChat))
+$form.Controls.Add($mainTabs)
 
 $grid = New-Object Windows.Forms.TableLayoutPanel -Property @{ Dock = 'Fill'; ColumnCount = 1; RowCount = 6; Padding = '10,10,10,10' }
 foreach ($h in 'AutoSize', 'AutoSize', 'AutoSize', 'Percent', 'AutoSize', 'Percent') {
     if ($h -eq 'Percent') { $rs = New-Object Windows.Forms.RowStyle -ArgumentList 'Percent', 50 } else { $rs = New-Object Windows.Forms.RowStyle -ArgumentList 'AutoSize' }
     $null = $grid.RowStyles.Add($rs)
 }
-$form.Controls.Add($grid)
+$tabStatus.Controls.Add($grid)
 
 $box = New-Object Windows.Forms.GroupBox -Property @{ Text = 'สถานะ'; Dock = 'Fill'; AutoSize = $true; Padding = '10,6,10,10' }
 $st = New-Object Windows.Forms.TableLayoutPanel -Property @{ Dock = 'Fill'; ColumnCount = 3; AutoSize = $true }
@@ -559,8 +581,644 @@ $btnCopy.Add_Click({ [Windows.Forms.Clipboard]::SetText($values['Tailscale IP'].
 $btnShare.Add_Click({ Start-Process 'https://login.tailscale.com/admin/machines' })
 $btn['คัดลอกรายงานส่งทีม'].Add_Click({ Invoke-Action { Copy-Report } })
 
+# ---------- embedded Discord-style group chat (SSH sync + optional direct HTTP) ----------
+
+$cBgTop     = [Drawing.Color]::FromArgb(30, 31, 34)
+$cBgSide    = [Drawing.Color]::FromArgb(43, 45, 49)
+$cBgFeed    = [Drawing.Color]::FromArgb(49, 51, 56)
+$cBgCard    = [Drawing.Color]::FromArgb(35, 36, 40)
+$cBgInput   = [Drawing.Color]::FromArgb(56, 58, 64)
+$cFgText    = [Drawing.Color]::FromArgb(219, 222, 225)
+$cFgMuted   = [Drawing.Color]::FromArgb(148, 155, 164)
+$cBlurple   = [Drawing.Color]::FromArgb(88, 101, 242)
+$cGreen     = [Drawing.Color]::FromArgb(45, 199, 112)
+$cBlueTeam  = [Drawing.Color]::FromArgb(114, 137, 218)
+$cPurpleAi  = [Drawing.Color]::FromArgb(192, 132, 252)
+
+$script:ChatChannels    = New-Object Collections.Generic.List[string]
+foreach ($dc in 'general', 'files', 'jobs') { [void]$script:ChatChannels.Add($dc) }
+$script:CurrentChannel  = 'general'
+$script:ChatMessages    = New-Object Collections.Generic.List[object]
+$script:ChatKnownIds    = @{}
+$script:ChatUnread      = @{}
+$script:ChatStagedFiles = New-Object Collections.Generic.List[string]
+$script:ChatTempFiles   = New-Object Collections.Generic.List[string]
+$script:ChatHttpSeq     = 0
+$script:ChatLoadedOnce  = $false
+$script:ChannelAtts     = @()
+
+function Format-FileSize([long]$n) {
+    if ($n -lt 1024) { return "$n B" }
+    if ($n -lt 1048576) { return ('{0:N1} KB' -f ($n / 1024.0)) }
+    if ($n -lt 1073741824) { return ('{0:N1} MB' -f ($n / 1048576.0)) }
+    return ('{0:N2} GB' -f ($n / 1073741824.0))
+}
+
+function Clean-SafeName([string]$n) {
+    $b = [IO.Path]::GetFileName(($n -replace '^\s+|\s+$', ''))
+    if (-not $b) { $b = 'file.bin' }
+    $b = [regex]::Replace($b, '[\x00-\x1f<>:"/\\|?*]', '_')
+    if ($b.Length -gt 180) { $b = $b.Substring(0, 180) }
+    $b
+}
+
+function Clean-ChannelName([string]$n) {
+    $s = (($n -replace '^#+', '').Trim().ToLower()) -replace '\s+', '-'
+    if ($s -notmatch '^[a-z0-9_\u0E00-\u0E7F-]{1,28}$') { return $null }
+    $s
+}
+
+function Load-ChatConfig {
+    $cfg = @{ name = $(if ($env:USERNAME) { $env:USERNAME } else { $env:COMPUTERNAME }); server = ''; key = '' }
+    if (Test-Path $ChatCfgFile) {
+        try {
+            $s = [IO.File]::ReadAllText($ChatCfgFile, $Utf8) | ConvertFrom-Json
+            if ($s.name) { $cfg.name = [string]$s.name }
+            if ($null -ne $s.server) { $cfg.server = [string]$s.server }
+            if ($null -ne $s.key) { $cfg.key = [string]$s.key }
+        } catch { }
+    }
+    $cfg
+}
+
+function Save-ChatConfig {
+    if (-not (Get-BridgeState)) { return }
+    Ensure-ChatDirs
+    $obj = [ordered]@{ name = $chatNameBox.Text.Trim(); server = $chatServerBox.Text.Trim(); key = $chatKeyBox.Text.Trim() }
+    [IO.File]::WriteAllText($ChatCfgFile, ($obj | ConvertTo-Json -Compress), $Utf8)
+}
+
+$chatCfg = Load-ChatConfig
+
+$chatRoot = New-Object Windows.Forms.TableLayoutPanel -Property @{ Dock = 'Fill'; ColumnCount = 1; RowCount = 2; BackColor = $cBgFeed }
+$null = $chatRoot.RowStyles.Add((New-Object Windows.Forms.RowStyle -ArgumentList 'AutoSize'))
+$null = $chatRoot.RowStyles.Add((New-Object Windows.Forms.RowStyle -ArgumentList 'Percent', 100))
+$tabChat.Controls.Add($chatRoot)
+
+# Top bar
+$chatTop = New-Object Windows.Forms.FlowLayoutPanel -Property @{ Dock = 'Fill'; AutoSize = $true; BackColor = $cBgTop; Padding = '8,6,8,6'; WrapContents = $true }
+$chatTop.Controls.Add((New-Object Windows.Forms.Label -Property @{ Text = 'ชื่อของคุณ:'; AutoSize = $true; ForeColor = $cFgMuted; Margin = '0,4,4,0' }))
+$chatNameBox = New-Object Windows.Forms.TextBox -Property @{ Text = $chatCfg.name; Width = 110; BackColor = $cBgInput; ForeColor = 'White'; BorderStyle = 'FixedSingle' }
+$chatTop.Controls.Add($chatNameBox)
+$chatTop.Controls.Add((New-Object Windows.Forms.Label -Property @{ Text = 'IP:Port ทีม (เว้นว่าง = ซิงก์ผ่าน SSH):'; AutoSize = $true; ForeColor = $cFgMuted; Margin = '10,4,4,0' }))
+$chatServerBox = New-Object Windows.Forms.TextBox -Property @{ Text = $chatCfg.server; Width = 145; BackColor = $cBgInput; ForeColor = 'White'; BorderStyle = 'FixedSingle' }
+$chatTop.Controls.Add($chatServerBox)
+$chatTop.Controls.Add((New-Object Windows.Forms.Label -Property @{ Text = 'รหัสห้อง:'; AutoSize = $true; ForeColor = $cFgMuted; Margin = '8,4,4,0' }))
+$chatKeyBox = New-Object Windows.Forms.TextBox -Property @{ Text = $chatCfg.key; Width = 65; UseSystemPasswordChar = $true; BackColor = $cBgInput; ForeColor = 'White'; BorderStyle = 'FixedSingle' }
+$chatTop.Controls.Add($chatKeyBox)
+$btnChatApply = New-Object Windows.Forms.Button -Property @{ Text = 'ใช้ค่านี้'; AutoSize = $true; BackColor = $cBlurple; ForeColor = 'White'; FlatStyle = 'Flat'; Margin = '6,0,8,0' }
+$btnChatApply.FlatAppearance.BorderSize = 0
+$chatTop.Controls.Add($btnChatApply)
+$lblChatMode = New-Object Windows.Forms.Label -Property @{ Text = '● ซิงก์ผ่าน SSH อัตโนมัติ'; AutoSize = $true; ForeColor = $cGreen; Font = $bold; Margin = '4,4,0,0' }
+$chatTop.Controls.Add($lblChatMode)
+$chatRoot.Controls.Add($chatTop, 0, 0)
+
+# Body: left channel list + right chat column
+$chatBody = New-Object Windows.Forms.TableLayoutPanel -Property @{ Dock = 'Fill'; ColumnCount = 2; RowCount = 1; BackColor = $cBgFeed }
+$null = $chatBody.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle -ArgumentList 'Absolute', 175))
+$null = $chatBody.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle -ArgumentList 'Percent', 100))
+$chatRoot.Controls.Add($chatBody, 0, 1)
+
+$sidePanel = New-Object Windows.Forms.TableLayoutPanel -Property @{ Dock = 'Fill'; ColumnCount = 1; RowCount = 3; BackColor = $cBgSide; Padding = '6,8,6,8' }
+$null = $sidePanel.RowStyles.Add((New-Object Windows.Forms.RowStyle -ArgumentList 'AutoSize'))
+$null = $sidePanel.RowStyles.Add((New-Object Windows.Forms.RowStyle -ArgumentList 'Percent', 100))
+$null = $sidePanel.RowStyles.Add((New-Object Windows.Forms.RowStyle -ArgumentList 'AutoSize'))
+$sideHdr = New-Object Windows.Forms.FlowLayoutPanel -Property @{ Dock = 'Fill'; AutoSize = $true; BackColor = $cBgSide }
+$sideHdr.Controls.Add((New-Object Windows.Forms.Label -Property @{ Text = 'ห้องพูดคุย'; AutoSize = $true; ForeColor = $cFgMuted; Font = $bold; Margin = '2,3,18,4' }))
+$btnNewChan = New-Object Windows.Forms.Button -Property @{ Text = '+ ห้อง'; AutoSize = $true; BackColor = $cBgInput; ForeColor = 'White'; FlatStyle = 'Flat' }
+$btnNewChan.FlatAppearance.BorderSize = 0
+$sideHdr.Controls.Add($btnNewChan)
+$sidePanel.Controls.Add($sideHdr, 0, 0)
+
+$chatChanList = New-Object Windows.Forms.ListBox -Property @{ Dock = 'Fill'; BackColor = $cBgSide; ForeColor = $cFgText; BorderStyle = 'None'; Font = (New-Object Drawing.Font('Leelawadee UI', 10.5)) }
+$sidePanel.Controls.Add($chatChanList, 0, 1)
+
+$btnSendReportChat = New-Object Windows.Forms.Button -Property @{ Text = '📤 ส่งรายงานสถานะเข้าแชต'; Dock = 'Fill'; AutoSize = $true; BackColor = $cBgCard; ForeColor = $cFgText; FlatStyle = 'Flat'; Padding = '4,4,4,4' }
+$btnSendReportChat.FlatAppearance.BorderSize = 0
+$sidePanel.Controls.Add($btnSendReportChat, 0, 2)
+$chatBody.Controls.Add($sidePanel, 0, 0)
+
+# Right chat column: Header, Feed, Attachments bar, Staged bar, Composer
+$rightCol = New-Object Windows.Forms.TableLayoutPanel -Property @{ Dock = 'Fill'; ColumnCount = 1; RowCount = 5; BackColor = $cBgFeed; Padding = '8,6,8,8' }
+$null = $rightCol.RowStyles.Add((New-Object Windows.Forms.RowStyle -ArgumentList 'AutoSize'))
+$null = $rightCol.RowStyles.Add((New-Object Windows.Forms.RowStyle -ArgumentList 'Percent', 68))
+$null = $rightCol.RowStyles.Add((New-Object Windows.Forms.RowStyle -ArgumentList 'Percent', 32))
+$null = $rightCol.RowStyles.Add((New-Object Windows.Forms.RowStyle -ArgumentList 'AutoSize'))
+$null = $rightCol.RowStyles.Add((New-Object Windows.Forms.RowStyle -ArgumentList 'AutoSize'))
+$chatBody.Controls.Add($rightCol, 1, 0)
+
+$lblChatChanTitle = New-Object Windows.Forms.Label -Property @{ Text = '# general   · ลากไฟล์มาวางในหน้านี้ หรือกด Ctrl+V วางรูปแคปหน้าจอได้เลย'; AutoSize = $true; ForeColor = 'White'; Font = $bold; Margin = '2,0,0,6' }
+$rightCol.Controls.Add($lblChatChanTitle, 0, 0)
+
+$chatFeed = New-Object Windows.Forms.RichTextBox -Property @{ Dock = 'Fill'; ReadOnly = $true; BackColor = $cBgFeed; ForeColor = $cFgText; BorderStyle = 'None'; DetectUrls = $true; Font = (New-Object Drawing.Font('Leelawadee UI', 10)) }
+$rightCol.Controls.Add($chatFeed, 0, 1)
+
+# Attachments list + image preview split
+$attSplit = New-Object Windows.Forms.TableLayoutPanel -Property @{ Dock = 'Fill'; ColumnCount = 2; RowCount = 1; BackColor = $cBgCard; Margin = '0,6,0,4'; Padding = '6,4,6,4' }
+$null = $attSplit.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle -ArgumentList 'Percent', 100))
+$null = $attSplit.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle -ArgumentList 'Absolute', 160))
+
+$attLeft = New-Object Windows.Forms.TableLayoutPanel -Property @{ Dock = 'Fill'; ColumnCount = 1; RowCount = 2; BackColor = $cBgCard }
+$null = $attLeft.RowStyles.Add((New-Object Windows.Forms.RowStyle -ArgumentList 'AutoSize'))
+$null = $attLeft.RowStyles.Add((New-Object Windows.Forms.RowStyle -ArgumentList 'Percent', 100))
+$attBar = New-Object Windows.Forms.FlowLayoutPanel -Property @{ Dock = 'Fill'; AutoSize = $true; BackColor = $cBgCard }
+$attBar.Controls.Add((New-Object Windows.Forms.Label -Property @{ Text = '📎 ไฟล์ในห้องนี้ (ดับเบิลคลิกหรือเลือกแล้วกดบันทึก):'; AutoSize = $true; ForeColor = $cFgMuted; Margin = '0,4,8,2' }))
+$btnSaveAtt = New-Object Windows.Forms.Button -Property @{ Text = '⬇ บันทึกไฟล์ที่เลือก...'; AutoSize = $true; BackColor = $cBlurple; ForeColor = 'White'; FlatStyle = 'Flat' }
+$btnSaveAtt.FlatAppearance.BorderSize = 0
+$attBar.Controls.Add($btnSaveAtt)
+$attLeft.Controls.Add($attBar, 0, 0)
+
+$attList = New-Object Windows.Forms.ListView -Property @{ Dock = 'Fill'; View = 'Details'; FullRowSelect = $true; BackColor = $cBgSide; ForeColor = 'White'; BorderStyle = 'None' }
+foreach ($ac in @(@('ชื่อไฟล์', 210), @('ขนาด', 80), @('ผู้ส่ง', 90), @('สถานะ', 130))) { $null = $attList.Columns.Add($ac[0], $ac[1]) }
+$attLeft.Controls.Add($attList, 0, 1)
+$attSplit.Controls.Add($attLeft, 0, 0)
+
+$attPreview = New-Object Windows.Forms.PictureBox -Property @{ Dock = 'Fill'; BackColor = $cBgTop; SizeMode = 'Zoom' }
+$attSplit.Controls.Add($attPreview, 1, 0)
+$rightCol.Controls.Add($attSplit, 0, 2)
+
+# Staged outgoing attachments bar
+$stagedPanel = New-Object Windows.Forms.FlowLayoutPanel -Property @{ Dock = 'Fill'; AutoSize = $true; Visible = $false; BackColor = $cBgCard; Padding = '6,4,6,4'; Margin = '0,2,0,4' }
+$lblStaged = New-Object Windows.Forms.Label -Property @{ Text = ''; AutoSize = $true; ForeColor = 'White'; Margin = '0,3,8,0' }
+$btnClearStaged = New-Object Windows.Forms.Button -Property @{ Text = '✕ ล้างไฟล์ที่จะส่ง'; AutoSize = $true; BackColor = $cBgInput; ForeColor = $cFgText; FlatStyle = 'Flat' }
+$btnClearStaged.FlatAppearance.BorderSize = 0
+$stagedPanel.Controls.AddRange(@($lblStaged, $btnClearStaged))
+$rightCol.Controls.Add($stagedPanel, 0, 3)
+
+# Composer bar
+$compGrid = New-Object Windows.Forms.TableLayoutPanel -Property @{ Dock = 'Fill'; ColumnCount = 4; RowCount = 1; BackColor = $cBgInput; Padding = '4,4,4,4' }
+$null = $compGrid.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle -ArgumentList 'AutoSize'))
+$null = $compGrid.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle -ArgumentList 'AutoSize'))
+$null = $compGrid.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle -ArgumentList 'Percent', 100))
+$null = $compGrid.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle -ArgumentList 'AutoSize'))
+$btnAttach = New-Object Windows.Forms.Button -Property @{ Text = '📎 แนบไฟล์'; AutoSize = $true; BackColor = $cBgSide; ForeColor = 'White'; FlatStyle = 'Flat'; Margin = '0,2,4,2'; Padding = '6,4,6,4' }
+$btnAttach.FlatAppearance.BorderSize = 0
+$btnPasteClip = New-Object Windows.Forms.Button -Property @{ Text = '📋 วางรูป/ไฟล์'; AutoSize = $true; BackColor = $cBgSide; ForeColor = $cFgText; FlatStyle = 'Flat'; Margin = '0,2,6,2'; Padding = '4,4,4,4' }
+$btnPasteClip.FlatAppearance.BorderSize = 0
+$chatInput = New-Object Windows.Forms.TextBox -Property @{ Dock = 'Fill'; Multiline = $true; Height = 42; ScrollBars = 'Vertical'; BackColor = $cBgInput; ForeColor = 'White'; BorderStyle = 'None'; Font = (New-Object Drawing.Font('Leelawadee UI', 10)) }
+$btnSendChat = New-Object Windows.Forms.Button -Property @{ Text = 'ส่ง ➤'; AutoSize = $true; BackColor = $cBlurple; ForeColor = 'White'; FlatStyle = 'Flat'; Font = $bold; Margin = '6,2,0,2'; Padding = '10,4,10,4' }
+$btnSendChat.FlatAppearance.BorderSize = 0
+$compGrid.Controls.Add($btnAttach, 0, 0)
+$compGrid.Controls.Add($btnPasteClip, 1, 0)
+$compGrid.Controls.Add($chatInput, 2, 0)
+$compGrid.Controls.Add($btnSendChat, 3, 0)
+$rightCol.Controls.Add($compGrid, 0, 4)
+
+function Get-ChatDirectBase {
+    $u = $chatServerBox.Text.Trim()
+    if (-not $u) { return '' }
+    if ($u -notmatch '^https?://') { $u = "http://$u" }
+    $u.TrimEnd('/')
+}
+
+function Invoke-ChatHttpJson([string]$Method, [string]$Path, $Body = $null) {
+    $base = Get-ChatDirectBase
+    if (-not $base) { throw 'ไม่ได้ตั้ง IP เครื่องหลัก' }
+    $req = [Net.HttpWebRequest]::Create("$base$Path")
+    $req.Method = $Method
+    $req.Timeout = 6000
+    $k = $chatKeyBox.Text.Trim()
+    if ($k) { $req.Headers.Add('X-Siitec-Key', $k) }
+    if ($null -ne $Body) {
+        $bytes = $Utf8.GetBytes(($Body | ConvertTo-Json -Compress -Depth 6))
+        $req.ContentType = 'application/json; charset=utf-8'
+        $req.ContentLength = $bytes.Length
+        $st = $req.GetRequestStream(); $st.Write($bytes, 0, $bytes.Length); $st.Close()
+    }
+    $resp = $req.GetResponse()
+    try {
+        $sr = New-Object IO.StreamReader($resp.GetResponseStream(), $Utf8)
+        $txt = $sr.ReadToEnd(); $sr.Close()
+        return ($txt | ConvertFrom-Json)
+    } finally { $resp.Close() }
+}
+
+function Upload-ChatFileHttp([string]$FilePath) {
+    $base = Get-ChatDirectBase
+    $fi = Get-Item -LiteralPath $FilePath
+    $safe = Clean-SafeName $fi.Name
+    $req = [Net.HttpWebRequest]::Create("$base/api/files")
+    $req.Method = 'POST'
+    $req.ContentType = 'application/octet-stream'
+    $req.ContentLength = $fi.Length
+    $req.Timeout = [Math]::Max(30000, [int]($fi.Length / 1024) + 30000)
+    $req.Headers.Add('X-File-Name', [Uri]::EscapeDataString($safe))
+    $k = $chatKeyBox.Text.Trim()
+    if ($k) { $req.Headers.Add('X-Siitec-Key', $k) }
+    $fs = [IO.File]::OpenRead($fi.FullName)
+    $rs = $req.GetRequestStream()
+    try { $fs.CopyTo($rs) } finally { $rs.Close(); $fs.Close() }
+    $resp = $req.GetResponse()
+    try {
+        $sr = New-Object IO.StreamReader($resp.GetResponseStream(), $Utf8)
+        $txt = $sr.ReadToEnd(); $sr.Close()
+        return ($txt | ConvertFrom-Json)
+    } finally { $resp.Close() }
+}
+
+function Find-LocalChatFile([string]$Fid) {
+    if (-not $Fid) { return $null }
+    foreach ($root in @((Join-Path $ChatInbox "files\$Fid"), (Join-Path $ChatOutbox "files\$Fid"))) {
+        if (Test-Path $root) {
+            $f = Get-ChildItem -LiteralPath $root -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne '.meta.json' } | Select-Object -First 1
+            if ($f) { return $f.FullName }
+        }
+    }
+    return $null
+}
+
+function Update-StagedBar {
+    if ($script:ChatStagedFiles.Count -eq 0) {
+        $stagedPanel.Visible = $false
+        return
+    }
+    $names = @($script:ChatStagedFiles | ForEach-Object {
+        $fi = Get-Item -LiteralPath $_ -ErrorAction SilentlyContinue
+        if ($fi) { "$($fi.Name) ($(Format-FileSize $fi.Length))" }
+    })
+    $lblStaged.Text = "ไฟล์ที่จะส่ง ($($script:ChatStagedFiles.Count)): " + ($names -join ',  ')
+    $stagedPanel.Visible = $true
+}
+
+function Stage-ChatFiles([string[]]$Paths) {
+    foreach ($p in $Paths) {
+        if ($p -and (Test-Path -LiteralPath $p -PathType Leaf) -and -not $script:ChatStagedFiles.Contains($p)) {
+            [void]$script:ChatStagedFiles.Add($p)
+        }
+    }
+    Update-StagedBar
+}
+
+function Paste-ChatClipboard([switch]$Quiet) {
+    if ([Windows.Forms.Clipboard]::ContainsFileDropList()) {
+        $fl = [Windows.Forms.Clipboard]::GetFileDropList()
+        $arr = @(); foreach ($x in $fl) { $arr += [string]$x }
+        Stage-ChatFiles $arr
+        return $true
+    }
+    if ([Windows.Forms.Clipboard]::ContainsImage()) {
+        $img = [Windows.Forms.Clipboard]::GetImage()
+        if ($img) {
+            $tmp = Join-Path $env:TEMP ('siitec_clip_' + (Get-Date -Format 'HHmmss_fff') + '.png')
+            $img.Save($tmp, [Drawing.Imaging.ImageFormat]::Png)
+            [void]$script:ChatTempFiles.Add($tmp)
+            Stage-ChatFiles @($tmp)
+            return $true
+        }
+    }
+    if (-not $Quiet) {
+        [Windows.Forms.MessageBox]::Show("ในคลิปบอร์ดยังไม่มีรูปภาพหรือไฟล์ที่คัดลอกไว้`n(กด Win+Shift+S แคปหน้าจอ หรือ Copy ไฟล์จาก Explorer แล้วกดวางได้เลย)", 'วางรูป/ไฟล์', 'OK', 'Information') | Out-Null
+    }
+    return $false
+}
+
+function Update-ChatChannelsUI {
+    $chatChanList.BeginUpdate()
+    $chatChanList.Items.Clear()
+    $selIdx = 0
+    for ($i = 0; $i -lt $script:ChatChannels.Count; $i++) {
+        $ch = $script:ChatChannels[$i]
+        $u = $(if ($script:ChatUnread.ContainsKey($ch)) { [int]$script:ChatUnread[$ch] } else { 0 })
+        $txt = " # $ch" + $(if ($u -gt 0) { "  ($u)" } else { '' })
+        [void]$chatChanList.Items.Add($txt)
+        if ($ch -eq $script:CurrentChannel) { $selIdx = $i }
+    }
+    if ($chatChanList.Items.Count -gt 0) { $chatChanList.SelectedIndex = $selIdx }
+    $chatChanList.EndUpdate()
+    $lblChatChanTitle.Text = "# $($script:CurrentChannel)   · ลากไฟล์มาวางในหน้านี้ หรือกด Ctrl+V วางรูปแคปหน้าจอได้เลย"
+    $tot = 0; foreach ($v in $script:ChatUnread.Values) { $tot += [int]$v }
+    if ($tot -gt 0) { $tabChat.Text = "💬  กลุ่มพูดคุย ($tot ใหม่)" } else { $tabChat.Text = '💬  กลุ่มพูดคุย (ส่งไฟล์ได้)' }
+}
+
+function Append-ChatMessageToFeed($m) {
+    $role = [string]$m.role
+    $badgeColor = $(if ($role -eq 'friend') { $cGreen } elseif ($role -eq 'ai') { $cPurpleAi } else { $cBlueTeam })
+    $badgeText  = $(if ($role -eq 'friend') { '[FRIEND] ' } elseif ($role -eq 'ai') { '[AI] ' } else { '[TEAM] ' })
+    $tsStr = [string]$m.ts
+    if ($tsStr.Length -ge 16) { $tsStr = "$($tsStr.Substring(8,2))/$($tsStr.Substring(5,2)) $($tsStr.Substring(11,5))" }
+
+    $chatFeed.SelectionStart = $chatFeed.TextLength; $chatFeed.SelectionLength = 0
+    $chatFeed.SelectionColor = $badgeColor; $chatFeed.SelectionFont = $bold
+    $chatFeed.AppendText($badgeText + "$($m.sender) ")
+    $chatFeed.SelectionColor = $cFgMuted; $chatFeed.SelectionFont = $font
+    $chatFeed.AppendText(" $tsStr`r`n")
+    if ($m.text) {
+        $chatFeed.SelectionColor = $cFgText; $chatFeed.SelectionFont = $font
+        $chatFeed.AppendText("$($m.text)`r`n")
+    }
+    foreach ($att in @($m.files)) {
+        if (-not $att -or -not $att.id) { continue }
+        $chatFeed.SelectionColor = [Drawing.Color]::FromArgb(240, 178, 50); $chatFeed.SelectionFont = $bold
+        $chatFeed.AppendText("   📎 $($att.name) ($(Format-FileSize ([long]$att.size)))`r`n")
+    }
+    $chatFeed.AppendText("`r`n")
+}
+
+function Refresh-ChannelAttachments {
+    $attList.BeginUpdate()
+    $attList.Items.Clear()
+    $script:ChannelAtts = @()
+    $base = Get-ChatDirectBase
+    foreach ($m in $script:ChatMessages) {
+        if ($m.channel -ne $script:CurrentChannel) { continue }
+        foreach ($att in @($m.files)) {
+            if (-not $att -or -not $att.id) { continue }
+            $fid = [string]$att.id
+            $localP = Find-LocalChatFile $fid
+            $wantP = Join-Path $ChatOutbox "want\$fid.want"
+            $status = $(if ($localP) { 'พร้อมบันทึก ✔' } elseif ($base) { 'พร้อมดาวน์โหลด ✔' } elseif (Test-Path $wantP) { 'กำลังดึงจากทีม...' } else { 'กดเพื่อดึงไฟล์จากทีม' })
+            $it = New-Object Windows.Forms.ListViewItem ([string]$att.name)
+            [void]$it.SubItems.Add((Format-FileSize ([long]$att.size)))
+            [void]$it.SubItems.Add([string]$m.sender)
+            [void]$it.SubItems.Add($status)
+            [void]$attList.Items.Add($it)
+            $script:ChannelAtts += [pscustomobject]@{ id = $fid; name = [string]$att.name; size = [long]$att.size; local = $localP }
+        }
+    }
+    $attList.EndUpdate()
+}
+
+function Render-CurrentChannel {
+    $chatFeed.Clear()
+    if ($attPreview.Image) { $old = $attPreview.Image; $attPreview.Image = $null; $old.Dispose() }
+    $chMsgs = @($script:ChatMessages | Where-Object { $_.channel -eq $script:CurrentChannel })
+    if ($chMsgs.Count -eq 0) {
+        $chatFeed.SelectionColor = $cFgMuted
+        $chatFeed.AppendText("ยินดีต้อนรับสู่ห้อง #$($script:CurrentChannel) — พิมพ์ข้อความหรือส่งไฟล์ให้ทีมได้เลย!`r`n`r`n")
+    } else {
+        foreach ($m in $chMsgs) { Append-ChatMessageToFeed $m }
+        $chatFeed.SelectionStart = $chatFeed.TextLength; $chatFeed.ScrollToCaret()
+    }
+    Refresh-ChannelAttachments
+}
+
+function Ingest-ChatMessages($NewMsgs, [string[]]$Chans) {
+    $chChanged = $false
+    foreach ($c in @($Chans)) {
+        $cc = Clean-ChannelName ([string]$c)
+        if ($cc -and -not $script:ChatChannels.Contains($cc)) { [void]$script:ChatChannels.Add($cc); $chChanged = $true }
+    }
+    $addedHere = @()
+    $myName = $chatNameBox.Text.Trim()
+    $chatActive = ($mainTabs.SelectedTab -eq $tabChat)
+    foreach ($m in @($NewMsgs)) {
+        if (-not $m -or -not $m.id) { continue }
+        $mid = [string]$m.id
+        if ($script:ChatKnownIds.ContainsKey($mid)) { continue }
+        $script:ChatKnownIds[$mid] = $true
+        $ch = $(if ($m.channel) { [string]$m.channel } else { 'general' })
+        if (-not $script:ChatChannels.Contains($ch)) { [void]$script:ChatChannels.Add($ch); $chChanged = $true }
+        [void]$script:ChatMessages.Add($m)
+        $fromOther = ([string]$m.sender -ne $myName) -or ([string]$m.role -ne 'friend')
+        if ($ch -eq $script:CurrentChannel) {
+            $addedHere += $m
+            if ($script:ChatLoadedOnce -and -not $chatActive -and $fromOther) {
+                $script:ChatUnread[$ch] = $(if ($script:ChatUnread.ContainsKey($ch)) { $script:ChatUnread[$ch] + 1 } else { 1 })
+                $chChanged = $true
+            }
+        } elseif ($script:ChatLoadedOnce -and $fromOther) {
+            $script:ChatUnread[$ch] = $(if ($script:ChatUnread.ContainsKey($ch)) { $script:ChatUnread[$ch] + 1 } else { 1 })
+            $chChanged = $true
+        }
+    }
+    if ($addedHere.Count -gt 0) {
+        if ($script:ChatMessages.Count -eq $addedHere.Count) { Render-CurrentChannel }
+        else {
+            foreach ($m in $addedHere) { Append-ChatMessageToFeed $m }
+            $chatFeed.SelectionStart = $chatFeed.TextLength; $chatFeed.ScrollToCaret()
+            Refresh-ChannelAttachments
+        }
+    } else {
+        # Refresh attachment availability in case a large requested file just arrived via SSH
+        if ($script:ChannelAtts.Count -gt 0) { Refresh-ChannelAttachments }
+    }
+    if ($chChanged) { Update-ChatChannelsUI }
+    $script:ChatLoadedOnce = $true
+}
+
+function Poll-FriendChat {
+    if ($Preview) { return }
+    Ensure-ChatDirs
+    $base = Get-ChatDirectBase
+    if ($base) {
+        try {
+            $st = Invoke-ChatHttpJson 'GET' "/api/state?after=$($script:ChatHttpSeq)"
+            $lblChatMode.Text = "● เชื่อมตรงสำเร็จ ($base)"
+            $lblChatMode.ForeColor = $cGreen
+            Ingest-ChatMessages $st.messages $st.channels
+            if ($st.seq -gt $script:ChatHttpSeq) { $script:ChatHttpSeq = [int]$st.seq }
+            return
+        } catch {
+            $lblChatMode.Text = '● ต่อ IP ทีมไม่ได้ (สลับใช้ซิงก์ SSH)'
+            $lblChatMode.ForeColor = [Drawing.Color]::DarkOrange
+        }
+    } else {
+        $lblChatMode.Text = $(if (Get-BridgeState) { '● ซิงก์ผ่าน SSH อัตโนมัติ' } else { '● ติดตั้ง Bridge หรือใส่ IP:Port ทีมเพื่อเริ่มแชต' })
+        $lblChatMode.ForeColor = $(if (Get-BridgeState) { $cGreen } else { $cFgMuted })
+    }
+    # Read from SSH-synced ChatInbox + local ChatOutbox
+    $chans = @()
+    $chFile = Join-Path $ChatInbox 'channels.json'
+    if (Test-Path $chFile) { try { $chans = @([IO.File]::ReadAllText($chFile, $Utf8) | ConvertFrom-Json) } catch { } }
+    $rawMsgs = New-Object Collections.Generic.List[object]
+    $inMsg = Join-Path $ChatInbox 'messages.jsonl'
+    if (Test-Path $inMsg) {
+        foreach ($line in [IO.File]::ReadAllLines($inMsg, $Utf8)) {
+            if (-not $line.Trim()) { continue }
+            try { $o = $line | ConvertFrom-Json; if ($o.id) { [void]$rawMsgs.Add($o) } } catch { }
+        }
+    }
+    if (Test-Path $ChatOutbox) {
+        foreach ($jf in @(Get-ChildItem $ChatOutbox -Filter '*.json' -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
+            try { $o = [IO.File]::ReadAllText($jf.FullName, $Utf8) | ConvertFrom-Json; if ($o.id) { [void]$rawMsgs.Add($o) } } catch { }
+        }
+    }
+    $sorted = @($rawMsgs | Sort-Object id)
+    Ingest-ChatMessages $sorted $chans
+}
+
+function Send-FriendChatMessage([string]$OverrideText = '') {
+    $txt = $(if ($OverrideText) { $OverrideText } else { $chatInput.Text.Trim() })
+    $files = @($script:ChatStagedFiles)
+    if (-not $txt -and $files.Count -eq 0) { return }
+    Save-ChatConfig
+    $who = $(if ($chatNameBox.Text.Trim()) { $chatNameBox.Text.Trim() } else { 'friend' })
+    $base = Get-ChatDirectBase
+    if ($base) {
+        try {
+            $uploaded = @()
+            foreach ($fp in $files) { $uploaded += (Upload-ChatFileHttp $fp) }
+            $body = [ordered]@{ channel = $script:CurrentChannel; sender = $who; role = 'friend'; text = $txt; files = $uploaded }
+            $null = Invoke-ChatHttpJson 'POST' '/api/messages' $body
+            if (-not $OverrideText) { $chatInput.Clear() }
+            $script:ChatStagedFiles.Clear(); Update-StagedBar
+            Poll-FriendChat
+            return
+        } catch {
+            [Windows.Forms.MessageBox]::Show("ส่งตรงไปที่ $base ไม่สำเร็จ:`n$($_.Exception.Message)`n`nหากไม่ได้อยู่วงเดียวกัน ให้เว้นช่อง IP:Port ว่างไว้เพื่อส่งผ่าน SSH ซิงก์อัตโนมัติ", 'ส่งไม่สำเร็จ', 'OK', 'Warning') | Out-Null
+            return
+        }
+    }
+    if (-not (Get-BridgeState)) {
+        [Windows.Forms.MessageBox]::Show("กด 'ติดตั้ง / ตั้งค่าใหม่' ที่แท็บสถานะเครื่องก่อน (หรือใส่ IP:Port เครื่องหลักของทีมถ้าอยู่ใน Tailscale/LAN เดียวกัน)", 'ยังไม่ได้ติดตั้ง', 'OK', 'Information') | Out-Null
+        return
+    }
+    Ensure-ChatDirs
+    $ms = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $mid = ('{0:D13}-{1}' -f $ms, ([guid]::NewGuid().ToString('N').Substring(0, 6)))
+    $attMeta = @()
+    foreach ($fp in $files) {
+        $fi = Get-Item -LiteralPath $fp
+        $safe = Clean-SafeName $fi.Name
+        $fid = (Get-Date -Format 'MMddHHmmss') + '-' + ([guid]::NewGuid().ToString('N').Substring(0, 8))
+        $dstDir = Join-Path $ChatOutbox "files\$fid"
+        New-Item -ItemType Directory -Force $dstDir | Out-Null
+        Copy-Item -LiteralPath $fi.FullName -Destination (Join-Path $dstDir $safe) -Force
+        $attMeta += [ordered]@{ id = $fid; name = $safe; size = [long]$fi.Length; mime = 'application/octet-stream' }
+    }
+    $rec = [ordered]@{ id = $mid; channel = $script:CurrentChannel; sender = $who; role = 'friend'; ts = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK'); text = $txt; files = $attMeta }
+    [IO.File]::WriteAllText((Join-Path $ChatOutbox "$mid.json"), ($rec | ConvertTo-Json -Compress -Depth 5), $Utf8)
+    if (-not $OverrideText) { $chatInput.Clear() }
+    $script:ChatStagedFiles.Clear(); Update-StagedBar
+    Poll-FriendChat
+}
+
+function Save-SelectedChatAttachment {
+    if ($attList.SelectedIndices.Count -eq 0) {
+        [Windows.Forms.MessageBox]::Show('คลิกเลือกไฟล์ในตารางไฟล์ก่อน', 'บันทึกไฟล์', 'OK', 'Information') | Out-Null
+        return
+    }
+    $item = $script:ChannelAtts[$attList.SelectedIndices[0]]
+    $localP = Find-LocalChatFile $item.id
+    $base = Get-ChatDirectBase
+    if (-not $localP -and -not $base) {
+        if (-not (Get-BridgeState)) { return }
+        Ensure-ChatDirs
+        $wantP = Join-Path $ChatOutbox "want\$($item.id).want"
+        [IO.File]::WriteAllText($wantP, (Get-Date).ToString('s'), $Utf8)
+        Refresh-ChannelAttachments
+        [Windows.Forms.MessageBox]::Show("ส่งคำขอดึงไฟล์ '$($item.name)' ไปที่เครื่องทีมแล้ว`nรอทีมซิงก์สักครู่ เมื่อสถานะขึ้น 'พร้อมบันทึก ✔' กดบันทึกอีกครั้งได้เลย", 'กำลังดึงไฟล์จากทีม', 'OK', 'Information') | Out-Null
+        return
+    }
+    $dlg = New-Object Windows.Forms.SaveFileDialog -Property @{ Title = 'บันทึกไฟล์จากห้องแชต'; FileName = $item.name }
+    if ($dlg.ShowDialog() -ne 'OK') { return }
+    if ($localP) {
+        Copy-Item -LiteralPath $localP -Destination $dlg.FileName -Force
+        return
+    }
+    try {
+        $req = [Net.HttpWebRequest]::Create("$base/api/files/$([Uri]::EscapeDataString($item.id))")
+        $req.Method = 'GET'; $req.Timeout = 60000
+        $k = $chatKeyBox.Text.Trim(); if ($k) { $req.Headers.Add('X-Siitec-Key', $k) }
+        $resp = $req.GetResponse()
+        $fs = [IO.File]::Create($dlg.FileName)
+        try { $resp.GetResponseStream().CopyTo($fs) } finally { $fs.Close(); $resp.Close() }
+    } catch {
+        [Windows.Forms.MessageBox]::Show("ดาวน์โหลดไม่สำเร็จ: $($_.Exception.Message)", 'ผิดพลาด', 'OK', 'Error') | Out-Null
+    }
+}
+
+$btnChatApply.Add_Click({
+    Save-ChatConfig
+    $script:ChatMessages.Clear(); $script:ChatKnownIds = @{}; $script:ChatHttpSeq = 0
+    Render-CurrentChannel; Poll-FriendChat
+})
+$chatChanList.Add_SelectedIndexChanged({
+    $idx = $chatChanList.SelectedIndex
+    if ($idx -ge 0 -and $idx -lt $script:ChatChannels.Count) {
+        $ch = $script:ChatChannels[$idx]
+        if ($ch -ne $script:CurrentChannel) {
+            $script:CurrentChannel = $ch
+            [void]$script:ChatUnread.Remove($ch)
+            Update-ChatChannelsUI
+            Render-CurrentChannel
+        }
+    }
+})
+$mainTabs.Add_SelectedIndexChanged({
+    if ($mainTabs.SelectedTab -eq $tabChat) {
+        [void]$script:ChatUnread.Remove($script:CurrentChannel)
+        Update-ChatChannelsUI
+        Poll-FriendChat
+    }
+})
+$btnNewChan.Add_Click({
+    $f = New-Object Windows.Forms.Form -Property @{ Text = 'สร้างห้องใหม่'; Size = '340,150'; StartPosition = 'CenterParent'; FormBorderStyle = 'FixedDialog'; MaximizeBox = $false; MinimizeBox = $false; Font = $font }
+    $lbl = New-Object Windows.Forms.Label -Property @{ Text = 'ชื่อห้อง (เช่น models, results):'; Left = 14; Top = 14; AutoSize = $true }
+    $tb = New-Object Windows.Forms.TextBox -Property @{ Left = 14; Top = 40; Width = 295 }
+    $ok = New-Object Windows.Forms.Button -Property @{ Text = 'สร้าง'; Left = 225; Top = 74; Width = 84; DialogResult = 'OK' }
+    $f.AcceptButton = $ok; $f.Controls.AddRange(@($lbl, $tb, $ok))
+    if ($f.ShowDialog() -eq 'OK') {
+        $cc = Clean-ChannelName $tb.Text
+        if (-not $cc) { [Windows.Forms.MessageBox]::Show('ชื่อห้องใช้ได้แค่ตัวอักษร ตัวเลข _ - ยาวไม่เกิน 28 ตัว', 'สร้างห้องไม่ได้', 'OK', 'Warning') | Out-Null; return }
+        $base = Get-ChatDirectBase
+        if ($base) { try { $null = Invoke-ChatHttpJson 'POST' '/api/channels' @{ name = $cc } } catch { } }
+        if (-not $script:ChatChannels.Contains($cc)) { [void]$script:ChatChannels.Add($cc) }
+        $script:CurrentChannel = $cc
+        Update-ChatChannelsUI; Render-CurrentChannel
+    }
+})
+$btnAttach.Add_Click({
+    $dlg = New-Object Windows.Forms.OpenFileDialog -Property @{ Title = 'เลือกไฟล์ที่จะส่งในแชต'; Multiselect = $true }
+    if ($dlg.ShowDialog() -eq 'OK') { Stage-ChatFiles $dlg.FileNames }
+})
+$btnPasteClip.Add_Click({ [void](Paste-ChatClipboard) })
+$btnClearStaged.Add_Click({ $script:ChatStagedFiles.Clear(); Update-StagedBar })
+$btnSendChat.Add_Click({ Send-FriendChatMessage })
+$chatInput.Add_KeyDown({
+    if ($_.KeyCode -eq 'Return' -and -not $_.Shift) {
+        $_.SuppressKeyPress = $true
+        Send-FriendChatMessage
+    } elseif ($_.Control -and $_.KeyCode -eq 'V') {
+        if ([Windows.Forms.Clipboard]::ContainsFileDropList() -or [Windows.Forms.Clipboard]::ContainsImage()) {
+            $_.SuppressKeyPress = $true
+            [void](Paste-ChatClipboard -Quiet)
+        }
+    }
+})
+$attList.Add_SelectedIndexChanged({
+    if ($attPreview.Image) { $old = $attPreview.Image; $attPreview.Image = $null; $old.Dispose() }
+    if ($attList.SelectedIndices.Count -eq 0) { return }
+    $item = $script:ChannelAtts[$attList.SelectedIndices[0]]
+    $localP = Find-LocalChatFile $item.id
+    if ($localP -and ([IO.Path]::GetExtension($localP).ToLower() -in @('.png', '.jpg', '.jpeg', '.gif', '.bmp'))) {
+        try {
+            $bytes = [IO.File]::ReadAllBytes($localP)
+            $ms = New-Object IO.MemoryStream(,$bytes)
+            $attPreview.Image = [Drawing.Image]::FromStream($ms)
+        } catch { }
+    }
+})
+$attList.Add_DoubleClick({ Save-SelectedChatAttachment })
+$btnSaveAtt.Add_Click({ Save-SelectedChatAttachment })
+$btnSendReportChat.Add_Click({
+    $ts = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
+    $rep = @("📊 รายงานเครื่อง $env:COMPUTERNAME ($(Get-Date -Format 'HH:mm:ss'))", "Tailscale IP: $(Get-TailscaleIp)", "GPU: $(Get-GpuText)", ('Disk C: free {0:N1} GB' -f ((Get-PSDrive C).Free / 1GB)))
+    $svc = Get-Service sshd -ErrorAction SilentlyContinue
+    if ($svc) { $rep += "sshd: $($svc.Status)" }
+    $mainTabs.SelectedTab = $tabChat
+    Send-FriendChatMessage ($rep -join "`n")
+})
+
+# Drag & Drop files onto chat tab / feed / input
+foreach ($dropTarget in @($tabChat, $chatFeed, $chatInput, $attList)) {
+    $dropTarget.AllowDrop = $true
+    $dropTarget.Add_DragEnter({
+        if ($_.Data.GetDataPresent([Windows.Forms.DataFormats]::FileDrop)) { $_.Effect = [Windows.Forms.DragDropEffects]::Copy }
+    })
+    $dropTarget.Add_DragDrop({
+        $dropped = $_.Data.GetData([Windows.Forms.DataFormats]::FileDrop)
+        if ($dropped) { Stage-ChatFiles ([string[]]$dropped) }
+    })
+}
+
+Update-ChatChannelsUI
+Render-CurrentChannel
+
 $timer = New-Object Windows.Forms.Timer -Property @{ Interval = 5000 }
-$timer.Add_Tick({ try { Update-View; Receive-Requests } catch { Add-Log "ผิดพลาด: $($_.Exception.Message)" } })
+$timer.Add_Tick({ try { Update-View; Receive-Requests; Poll-FriendChat } catch { Add-Log "ผิดพลาด: $($_.Exception.Message)" } })
+$chatFastTimer = New-Object Windows.Forms.Timer -Property @{ Interval = 2000 }
+$chatFastTimer.Add_Tick({ try { if ($mainTabs.SelectedTab -eq $tabChat) { Poll-FriendChat } } catch { } })
 
 $form.Add_Shown({
     Update-View -Logins
@@ -585,6 +1243,14 @@ $form.Add_Shown({
         $form.DrawToBitmap($bmp, (New-Object Drawing.Rectangle 0, 0, $form.Width, $form.Height))
         $bmp.Save($env:BRIDGE_PREVIEW_PNG)
         $form.Close()
-    } else { $timer.Start() }
+    } else {
+        Ensure-ChatDirs
+        Poll-FriendChat
+        $timer.Start()
+        $chatFastTimer.Start()
+    }
+})
+$form.Add_FormClosed({
+    foreach ($tf in $script:ChatTempFiles) { Remove-Item -LiteralPath $tf -Force -ErrorAction SilentlyContinue }
 })
 [void]$form.ShowDialog()

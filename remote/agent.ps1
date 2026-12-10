@@ -11,6 +11,8 @@
 #   fingerprint -EnvId HASH          run bin\fingerprint.py in the env
 #   request -Id REQ -Arg FIX[:TEXT]    ask the friend's window to run a whitelisted admin fix (or show TEXT)
 #   request-result -Id REQ         the friend's answer, if any
+#   chat-poll [-Arg AFTER_ID]      read friend's outgoing chat messages/file requests and report inbox state
+#   chat-apply                     apply chat\stage_in\push.tgz from team into friend's chat inbox
 param(
     [Parameter(Mandatory = $true)][string]$Action,
     [string]$Root = (Join-Path $HOME 'siitec'),
@@ -26,8 +28,12 @@ $Utf8 = New-Object Text.UTF8Encoding $false
 [Console]::OutputEncoding = $Utf8
 $Inbox = Join-Path $env:ProgramData 'siitec-bridge\inbox'
 $Results = Join-Path $env:ProgramData 'siitec-bridge\results'
+$LocalMode = (Split-Path $Root -Leaf) -eq 'siitec-local'
+$ChatBase = $(if ($LocalMode) { Join-Path $Root 'friend-chat' } else { Join-Path $env:ProgramData 'siitec-bridge\chat' })
+$ChatInbox = Join-Path $ChatBase 'inbox'
+$ChatOutbox = Join-Path $ChatBase 'outbox'
 
-foreach ($d in 'bin', 'envs', 'jobs', 'locks', 'uv') { New-Item -ItemType Directory -Force (Join-Path $Root $d) | Out-Null }
+foreach ($d in 'bin', 'envs', 'jobs', 'locks', 'uv', 'chat') { New-Item -ItemType Directory -Force (Join-Path $Root $d) | Out-Null }
 $env:UV_PYTHON_INSTALL_DIR = Join-Path $Root 'uv\python'
 $env:UV_CACHE_DIR = Join-Path $Root 'uv\cache'
 $env:UV_TOOL_DIR = Join-Path $Root 'uv\tools'
@@ -129,6 +135,7 @@ function Get-Doctor {
     $info.jobs = $jobs
     $info.net = [ordered]@{ pypi = (Test-Port 'pypi.org'); wheels = (Test-Port 'files.pythonhosted.org'); pytorch = (Test-Port 'download.pytorch.org'); hf = (Test-Port 'huggingface.co'); github = (Test-Port 'github.com') }
     $info.admin_channel = (Test-Path $Inbox)
+    $info.chat_channel = (Test-Path $ChatInbox)
     $info.tar = Test-Path $Tar
     # can this logon (over SSH: a service session, not the desktop) reach the GPU at all? asked of the driver directly,
     # so it is known before any torch download
@@ -294,6 +301,106 @@ function Clear-Space {
     Out-Line ('freed {0:N1} GB, {1:N1} GB free now' -f (($after - $before) / 1GB), ($after / 1GB))
 }
 
+function Get-ChatPoll {
+    if (-not (Test-Path $ChatInbox)) {
+        return [ordered]@{ enabled = $false; inbox_seq = 0; channels = @(); outbox_msgs = @(); wants = @(); have_files = @() }
+    }
+    New-Item -ItemType Directory -Force (Join-Path $Root 'chat\stage_in') | Out-Null
+    $seqFile = Join-Path $ChatInbox 'seq.txt'
+    $inSeq = 0
+    if (Test-Path $seqFile) { try { $inSeq = [int]([IO.File]::ReadAllText($seqFile, $Utf8).Trim()) } catch { $inSeq = 0 } }
+    $chFile = Join-Path $ChatInbox 'channels.json'
+    $chans = @()
+    if (Test-Path $chFile) { try { $chans = @(Read-Json $chFile) } catch { $chans = @() } }
+    $haveFiles = @()
+    $inFilesDir = Join-Path $ChatInbox 'files'
+    if (Test-Path $inFilesDir) {
+        $haveFiles = @(Get-ChildItem $inFilesDir -Directory -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
+    }
+    $msgs = @()
+    $stageOut = Join-Path $Root 'chat\stage_out'
+    if (Test-Path $stageOut) { Remove-Item $stageOut -Recurse -Force -ErrorAction SilentlyContinue }
+    if (Test-Path $ChatOutbox) {
+        $jsonFiles = @(Get-ChildItem $ChatOutbox -Filter '*.json' -File -ErrorAction SilentlyContinue | Sort-Object Name)
+        foreach ($jf in $jsonFiles) {
+            $baseId = [IO.Path]::GetFileNameWithoutExtension($jf.Name)
+            if ($Arg -and ($baseId -le $Arg)) { continue }
+            try { $m = [IO.File]::ReadAllText($jf.FullName, $Utf8) | ConvertFrom-Json } catch { continue }
+            foreach ($att in @($m.files)) {
+                if (-not $att -or -not $att.id) { continue }
+                $srcDir = Join-Path $ChatOutbox "files\$($att.id)"
+                if (Test-Path $srcDir) {
+                    $dstDir = Join-Path $stageOut "$($att.id)"
+                    New-Item -ItemType Directory -Force $dstDir | Out-Null
+                    Copy-Item (Join-Path $srcDir '*') $dstDir -Force -ErrorAction SilentlyContinue
+                }
+            }
+            $msgs += $m
+        }
+    }
+    $wants = @()
+    $wantDir = Join-Path $ChatOutbox 'want'
+    if (Test-Path $wantDir) {
+        foreach ($wf in @(Get-ChildItem $wantDir -Filter '*.want' -File -ErrorAction SilentlyContinue)) {
+            $fid = [IO.Path]::GetFileNameWithoutExtension($wf.Name)
+            if ($fid -and ($haveFiles -notcontains $fid)) { $wants += $fid }
+        }
+    }
+    [ordered]@{ enabled = $true; inbox_seq = $inSeq; channels = $chans; outbox_msgs = $msgs; wants = $wants; have_files = $haveFiles }
+}
+
+function Apply-ChatPush {
+    if (-not (Test-Path $ChatInbox)) { throw 'friend chat inbox not available' }
+    $bundle = Join-Path $Root 'chat\stage_in\push.tgz'
+    if (-not (Test-Path $bundle)) { throw 'missing chat push.tgz' }
+    $unpack = Join-Path $Root 'chat\stage_in\unpacked'
+    if (Test-Path $unpack) { Remove-Item $unpack -Recurse -Force }
+    New-Item -ItemType Directory -Force $unpack | Out-Null
+    if ((Invoke-Streamed "`"$Tar`" -xzf `"$bundle`" -C `"$unpack`"") -ne 0) { throw 'could not unpack chat push.tgz' }
+    $chSrc = Join-Path $unpack 'channels.json'
+    if (Test-Path $chSrc) { Copy-Item $chSrc (Join-Path $ChatInbox 'channels.json') -Force }
+    $inMsgFile = Join-Path $ChatInbox 'messages.jsonl'
+    $known = @{}
+    if (Test-Path $inMsgFile) {
+        foreach ($line in [IO.File]::ReadAllLines($inMsgFile, $Utf8)) {
+            if (-not $line.Trim()) { continue }
+            try { $o = $line | ConvertFrom-Json; if ($o.id) { $known[$o.id] = $true } } catch { }
+        }
+    }
+    $newMsgSrc = Join-Path $unpack 'new_messages.jsonl'
+    if (Test-Path $newMsgSrc) {
+        $toAdd = New-Object Collections.Generic.List[string]
+        foreach ($line in [IO.File]::ReadAllLines($newMsgSrc, $Utf8)) {
+            if (-not $line.Trim()) { continue }
+            try {
+                $o = $line | ConvertFrom-Json
+                if ($o.id -and -not $known.ContainsKey($o.id)) {
+                    $known[$o.id] = $true
+                    $toAdd.Add($line)
+                }
+            } catch { }
+        }
+        if ($toAdd.Count -gt 0) {
+            [IO.File]::AppendAllLines($inMsgFile, $toAdd, $Utf8)
+        }
+    }
+    $filesSrc = Join-Path $unpack 'files'
+    if (Test-Path $filesSrc) {
+        $inFilesDir = Join-Path $ChatInbox 'files'
+        New-Item -ItemType Directory -Force $inFilesDir | Out-Null
+        foreach ($fd in @(Get-ChildItem $filesSrc -Directory)) {
+            $dst = Join-Path $inFilesDir $fd.Name
+            New-Item -ItemType Directory -Force $dst | Out-Null
+            Copy-Item (Join-Path $fd.FullName '*') $dst -Force
+        }
+    }
+    $seqSrc = Join-Path $unpack 'seq.txt'
+    if (Test-Path $seqSrc) { Copy-Item $seqSrc (Join-Path $ChatInbox 'seq.txt') -Force }
+    Remove-Item (Join-Path $Root 'chat\stage_in') -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item (Join-Path $Root 'chat\stage_out') -Recurse -Force -ErrorAction SilentlyContinue
+    Out-Line 'chat synced'
+}
+
 try {
     switch ($Action) {
         'doctor' { Out-Line ('@@JSON ' + ((Get-Doctor) | ConvertTo-Json -Compress -Depth 5)) }
@@ -322,6 +429,12 @@ try {
         'request-result' {
             $r = Join-Path $Results "$Id.json"
             if (Test-Path $r) { Out-Line ('@@JSON ' + [IO.File]::ReadAllText($r, $Utf8)) } else { Out-Line '@@JSON {"state":"waiting"}' }
+        }
+        'chat-poll' {
+            Out-Line ('@@JSON ' + ((Get-ChatPoll) | ConvertTo-Json -Compress -Depth 6))
+        }
+        'chat-apply' {
+            Apply-ChatPush
         }
         default { throw "unknown action $Action" }
     }

@@ -8,12 +8,18 @@ usage: python bridge.py machines | add NAME IP | remove NAME
        python bridge.py doctor NAME                 health check, printed as issues
        python bridge.py env NAME [--rebuild]        make NAME's env match the venv in the settings
        python bridge.py job NAME FOLDER "COMMAND" [--pull out]
+       python bridge.py chat channels | create CHANNEL | read [CHANNEL] [--limit 30] [--json]
+       python bridge.py chat send [CHANNEL] "TEXT" [--file PATH ...] [--name NAME] [--role ai]
+       python bridge.py chat pull FILE_ID [DEST_DIR] | sync [NAME] | serve [--port 8765]
        python bridge.py fix NAME FIX                one of: """
 import base64, datetime, hashlib, json, os, re, shutil, subprocess, sys, tarfile, tempfile, time, uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import chat
 AGENT = HERE / "remote" / "agent.ps1"
 FINGERPRINT = HERE / "remote" / "fingerprint.py"
 KEY = Path.home() / ".ssh" / "siitec_gpu_ed25519"
@@ -56,13 +62,35 @@ class Machine:
         return f"siitec-{self.name}"
 
 
+def default_chat_settings():
+    return {
+        "mode": "host",                               # "host" or "client"
+        "server": f"127.0.0.1:{chat.DEFAULT_PORT}",   # host:port when mode == "client"
+        "port": chat.DEFAULT_PORT,
+        "name": os.environ.get("USERNAME") or os.environ.get("COMPUTERNAME") or "team",
+        "key": "",
+        "dir": str(Path.home() / "siitec-chat"),
+        "sync_friends": True,
+        "cursors": {},
+    }
+
+
 def load_settings():
     s = {"machines": [], "venv": str(Path.home() / "siitec-venv-gpu"), "runs": str(Path.home() / "siitec-runs"),
-         "jobs": [], "job": {"folder": "", "command": "python main.py", "pull": "out", "split": False}}
+         "jobs": [], "job": {"folder": "", "command": "python main.py", "pull": "out", "split": False},
+         "chat": default_chat_settings()}
     if SETTINGS.exists():
         try:
             saved = json.loads(SETTINGS.read_text(encoding="utf-8"))
-            s.update({k: v for k, v in saved.items() if k in s})
+            for k, v in saved.items():
+                if k == "chat" and isinstance(v, dict):
+                    c = default_chat_settings()
+                    c.update({ck: cv for ck, cv in v.items() if ck in c})
+                    if not isinstance(c.get("cursors"), dict):
+                        c["cursors"] = {}
+                    s["chat"] = c
+                elif k in s:
+                    s[k] = v
         except (json.JSONDecodeError, OSError):
             pass
     return s
@@ -542,6 +570,289 @@ def compare(ref, other):
     return out
 
 
+# ---------------------------------------------------------------- group chat + file sharing (HTTP + SSH friend sync)
+
+def _as_list(x):
+    if x is None:
+        return []
+    return x if isinstance(x, list) else [x]
+
+
+def chat_store(s=None):
+    cs = (s or load_settings())["chat"]
+    return chat.ChatStore(cs["dir"])
+
+
+def chat_backend(s=None):
+    """Return a ChatClient (when connected to remote host or local live server) or ChatStore (offline host mode)."""
+    cs = (s or load_settings())["chat"]
+    if cs.get("mode") == "client":
+        return chat.ChatClient(cs["server"], room_key=cs.get("key", ""))
+    port = int(cs.get("port") or chat.DEFAULT_PORT)
+    client = chat.ChatClient(f"127.0.0.1:{port}", room_key=cs.get("key", ""), timeout=1.5)
+    try:
+        client.ping()
+        return client
+    except chat.ChatError:
+        return chat.ChatStore(cs["dir"])
+
+
+def chat_channels(s=None):
+    try:
+        return chat_backend(s).state(after=10**9)["channels"]
+    except chat.ChatError as e:
+        raise BridgeError(str(e))
+
+
+def chat_create_channel(name, s=None):
+    try:
+        return chat_backend(s).create_channel(name)
+    except chat.ChatError as e:
+        raise BridgeError(str(e))
+
+
+def chat_messages(channel=None, limit=50, after=0, s=None):
+    try:
+        return chat_backend(s).state(after=after, channel=channel, limit=limit)["messages"]
+    except chat.ChatError as e:
+        raise BridgeError(str(e))
+
+
+def chat_send(channel="general", text="", files=None, sender=None, role="team", s=None):
+    s = s or load_settings()
+    who = sender or s["chat"].get("name") or "team"
+    try:
+        return chat_backend(s).send_message(channel=channel, sender=who, text=text, files=files or [], role=role)
+    except chat.ChatError as e:
+        raise BridgeError(str(e))
+
+
+def chat_pull_file(file_id, dest_dir=".", s=None):
+    try:
+        return chat_backend(s).download_file(file_id, dest_dir)
+    except chat.ChatError as e:
+        raise BridgeError(str(e))
+
+
+def chat_sync_machine(m, store=None, s=None, on_line=lambda l: None):
+    """Two-way chat & attachment sync with a friend machine over SSH (for one-way Tailscale shares)."""
+    s = s or load_settings()
+    store = store or chat_store(s)
+    cursors = s["chat"].setdefault("cursors", {})
+    after_id = cursors.get(m.name, "")
+    r = agent(m, "chat-poll", lambda l: None, arg=after_id)
+    if r.code != 0 or not r.data:
+        raise BridgeError(r.error or f"ซิงก์แชตกับ {m.name} ไม่ได้")
+    d = r.data
+    if not d.get("enabled"):
+        return {"machine": m.name, "enabled": False, "pulled": 0, "pushed": 0}
+
+    pulled = 0
+    new_cursor = after_id
+    outbox_msgs = _as_list(d.get("outbox_msgs"))
+    if outbox_msgs:
+        with tempfile.TemporaryDirectory() as tmp:
+            for msg in outbox_msgs:
+                if not isinstance(msg, dict) or not msg.get("id"):
+                    continue
+                mid = str(msg["id"])
+                attached = []
+                for att in _as_list(msg.get("files")):
+                    if not isinstance(att, dict) or not att.get("id"):
+                        continue
+                    fid = str(att["id"])
+                    existing_p, existing_info = store.file_path(fid)
+                    if existing_p:
+                        attached.append(existing_info)
+                        continue
+                    dl_root = Path(tmp) / fid
+                    if scp_from(m, f"chat/stage_out/{fid}", dl_root):
+                        inner = dl_root / fid
+                        search_dir = inner if inner.is_dir() else dl_root
+                        found = [p for p in search_dir.iterdir() if p.is_file()]
+                        if found:
+                            attached.append(store.upload_file(found[0], file_id=fid))
+                            continue
+                    attached.append({
+                        "id": fid,
+                        "name": chat.clean_filename(att.get("name", "file")),
+                        "size": int(att.get("size", 0)),
+                        "sha256": str(att.get("sha256", "")),
+                        "mime": str(att.get("mime", "application/octet-stream")),
+                    })
+                try:
+                    store.send_message(
+                        channel=msg.get("channel") or "general",
+                        sender=msg.get("sender") or m.name,
+                        text=msg.get("text") or "",
+                        files=attached,
+                        role=msg.get("role") or "friend",
+                        msg_id=mid,
+                        ts=msg.get("ts"),
+                    )
+                    pulled += 1
+                except chat.ChatError:
+                    pass
+                if mid > new_cursor:
+                    new_cursor = mid
+        if new_cursor != after_id:
+            cursors[m.name] = new_cursor
+            save_settings(s)
+
+    inbox_seq = int(d.get("inbox_seq") or 0)
+    remote_chans = [str(c) for c in _as_list(d.get("channels")) if c]
+    have_files = set(str(f) for f in _as_list(d.get("have_files")) if f)
+    wants = [str(f) for f in _as_list(d.get("wants")) if f]
+    st = store.state(after=inbox_seq)
+    new_msgs = st["messages"]
+    chans_changed = st["channels"] != remote_chans
+    files_to_push = {}
+    for msg in new_msgs:
+        for att in msg.get("files") or []:
+            fid = att.get("id")
+            if fid and fid not in have_files and int(att.get("size", 0)) <= chat.AUTO_SYNC_MAX_BYTES:
+                p, info = store.file_path(fid)
+                if p:
+                    files_to_push[fid] = (p, info)
+    for fid in wants:
+        if fid not in have_files:
+            p, info = store.file_path(fid)
+            if p:
+                files_to_push[fid] = (p, info)
+
+    pushed = 0
+    if new_msgs or chans_changed or files_to_push:
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp) / "pkg"
+            stage.mkdir()
+            (stage / "channels.json").write_text(json.dumps(st["channels"], ensure_ascii=False, indent=1), encoding="utf-8")
+            (stage / "seq.txt").write_text(str(st["seq"]), encoding="utf-8")
+            if new_msgs:
+                lines = "\n".join(json.dumps({k: v for k, v in msg.items() if k != "seq"}, ensure_ascii=False) for msg in new_msgs) + "\n"
+                (stage / "new_messages.jsonl").write_text(lines, encoding="utf-8")
+            for fid, (src_p, info) in files_to_push.items():
+                fd = stage / "files" / fid
+                fd.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_p, fd / chat.clean_filename(info.get("name") or src_p.name))
+            bundle = Path(tmp) / "push.tgz"
+            with tarfile.open(bundle, "w:gz") as tf:
+                for p in sorted(stage.iterdir()):
+                    tf.add(p, arcname=p.name)
+            scp_to(m, [bundle], "chat/stage_in/")
+        ar = agent(m, "chat-apply", lambda l: None)
+        if ar.code != 0:
+            raise BridgeError(ar.error or f"อัปเดตแชตฝั่ง {m.name} ไม่สำเร็จ")
+        pushed = len(new_msgs)
+
+    if pulled or pushed:
+        on_line(f"ซิงก์แชต {m.name}: รับ {pulled} ข้อความ · ส่ง {pushed} ข้อความ")
+    return {"machine": m.name, "enabled": True, "pulled": pulled, "pushed": pushed}
+
+
+def _cli_chat(args, s):
+    sub = args[0] if args else "read"
+    rest = args[1:]
+    if sub == "channels":
+        for c in chat_channels(s):
+            print(f"#{c}")
+    elif sub == "create" and rest:
+        chans = chat_create_channel(rest[0], s)
+        print(" ".join(f"#{c}" for c in chans))
+    elif sub == "read":
+        limit, as_json, pos = 30, False, []
+        i = 0
+        while i < len(rest):
+            if rest[i] == "--limit" and i + 1 < len(rest):
+                limit = int(rest[i + 1]); i += 2
+            elif rest[i] == "--json":
+                as_json = True; i += 1
+            else:
+                pos.append(rest[i]); i += 1
+        ch = pos[0] if pos else None
+        msgs = chat_messages(channel=ch, limit=limit, s=s)
+        if as_json:
+            print(json.dumps(msgs, ensure_ascii=False, indent=1))
+            return
+        for m in msgs:
+            ts_short = (m.get("ts") or "")[11:16] or m.get("ts", "")
+            badge = f"[{m.get('role', 'team').upper()}]"
+            head = f"#{m.get('channel', 'general')} {ts_short} {badge} {m.get('sender', '?')}:"
+            if m.get("text"):
+                print(f"{head} {m['text']}")
+            else:
+                print(head)
+            for f in m.get("files") or []:
+                print(f"   📎 {f.get('name')} ({chat.format_size(f.get('size', 0))}) -> file_id: {f.get('id')}")
+    elif sub == "send":
+        files, sender, role, pos = [], None, "ai", []
+        i = 0
+        while i < len(rest):
+            if rest[i] == "--file" and i + 1 < len(rest):
+                files.append(rest[i + 1]); i += 2
+            elif rest[i] == "--name" and i + 1 < len(rest):
+                sender = rest[i + 1]; i += 2
+            elif rest[i] == "--role" and i + 1 < len(rest):
+                role = rest[i + 1]; i += 2
+            else:
+                pos.append(rest[i]); i += 1
+        if len(pos) >= 2:
+            channel, text = pos[0], " ".join(pos[1:])
+        elif len(pos) == 1:
+            if files and pos[0].lstrip("#") in chat_channels(s):
+                channel, text = pos[0], ""
+            else:
+                channel, text = "general", pos[0]
+        elif files:
+            channel, text = "files", ""
+        else:
+            raise BridgeError('ต้องระบุข้อความหรือ --file เช่น: python -X utf8 bridge.py chat send general "สวัสดี" --file out/plot.png')
+        msg = chat_send(channel=channel, text=text, files=files, sender=sender, role=role, s=s)
+        print(json.dumps(msg, ensure_ascii=False))
+    elif sub == "pull" and rest:
+        fid = rest[0]
+        dest = rest[1] if len(rest) > 1 else "."
+        out = chat_pull_file(fid, dest, s=s)
+        print(str(out))
+    elif sub == "sync":
+        targets = [find_machine(rest[0], s)] if rest else [m for m in machines(s) if not m.local]
+        store = chat_store(s)
+        for m in targets:
+            res = chat_sync_machine(m, store=store, s=s, on_line=print)
+            print(json.dumps(res, ensure_ascii=False))
+    elif sub == "config":
+        cs = s["chat"]
+        i = 0
+        while i < len(rest):
+            k = rest[i]
+            if k in ("--mode", "--server", "--name", "--key", "--dir") and i + 1 < len(rest):
+                cs[k[2:]] = rest[i + 1]; i += 2
+            elif k == "--port" and i + 1 < len(rest):
+                cs["port"] = int(rest[i + 1]); i += 2
+            else:
+                i += 1
+        save_settings(s)
+        print(json.dumps(cs, ensure_ascii=False, indent=1))
+    elif sub == "serve":
+        port = int(s["chat"].get("port") or chat.DEFAULT_PORT)
+        if "--port" in rest:
+            idx = rest.index("--port")
+            if idx + 1 < len(rest):
+                port = int(rest[idx + 1])
+        store = chat_store(s)
+        srv = chat.ChatServer(store, port=port, room_key=s["chat"].get("key", ""))
+        srv.start()
+        ips = chat.detect_ips()
+        addrs = [f"{ip}:{srv.port}" for ip in ips["tailscale"] + ips["lan"]] or [f"127.0.0.1:{srv.port}"]
+        print("เปิด Chat Server แล้วที่: " + ", ".join(addrs), flush=True)
+        try:
+            while True:
+                time.sleep(1)
+        except KeyboardInterrupt:
+            srv.stop()
+    else:
+        raise BridgeError("คำสั่ง chat: channels | create CH | read [CH] [--limit N] [--json] | send [CH] TEXT [--file PATH] | pull FILE_ID [DIR] | sync [MACHINE] | config | serve")
+
+
 # ---------------------------------------------------------------- CLI
 
 def main(argv):
@@ -576,6 +887,8 @@ def main(argv):
             sys.exit(res.code)
         elif cmd == "fix" and len(pos) == 2:
             apply_fix(pos[1], find_machine(pos[0], s), export_lock(s["venv"]))
+        elif cmd == "chat":
+            _cli_chat(argv[1:], s)
         else:
             print(__doc__ + ", ".join(FIXES))
     except BridgeError as e:
