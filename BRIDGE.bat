@@ -1,5 +1,2 @@
 @echo off
-chcp 65001 >nul
-set PYTHONIOENCODING=utf-8
-python "%~dp0bridge.py" %*
-pause
+start "" pythonw "%~dp0bridge_gui.py"

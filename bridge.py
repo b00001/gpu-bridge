@@ -56,6 +56,8 @@ def remote_mkdir(*dirs):
 def connect(address):
     if not KEY.exists():
         sys.exit(f"no key at {KEY}")
+    if not address or " " in address:
+        sys.exit("give the friend's Tailscale IP, e.g. 100.101.102.103")
     block = (f"# siitec-bridge begin\nHost {HOST}\n    HostName {address}\n    User siitec\n    IdentityFile {KEY.as_posix()}\n"
              f"    IdentitiesOnly yes\n    StrictHostKeyChecking accept-new\n    ServerAliveInterval 30\n# siitec-bridge end\n")
     text = SSH_CONFIG.read_text(encoding="utf-8") if SSH_CONFIG.exists() else ""
