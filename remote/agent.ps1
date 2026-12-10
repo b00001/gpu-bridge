@@ -17,7 +17,8 @@ param(
     [string]$Id = '',
     [string]$EnvId = 'none',
     [string]$Cmd64 = '',
-    [string]$Arg = ''
+    [string]$Arg = '',
+    [string]$Text64 = ''   # free text travels base64: the remote login shell is cmd.exe, which splits on spaces
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -43,7 +44,8 @@ function Out-Line([string]$s) { [Console]::Out.WriteLine($s); [Console]::Out.Flu
 function Invoke-Streamed([string]$CommandLine, [string]$WorkDir = '', [string]$LogFile = '', [string]$PidFile = '') {
     $psi = New-Object Diagnostics.ProcessStartInfo
     $psi.FileName = Join-Path $env:windir 'System32\cmd.exe'
-    $psi.Arguments = '/d /s /c "' + $CommandLine + ' 2>&1"'
+    # chcp 65001 so cmd's own messages arrive as UTF-8 like everything else (Thai Windows would send them in the OEM codepage)
+    $psi.Arguments = '/d /s /c "chcp 65001 >nul & ' + $CommandLine + ' 2>&1"'
     $psi.UseShellExecute = $false
     $psi.RedirectStandardOutput = $true
     $psi.StandardOutputEncoding = $Utf8
@@ -125,6 +127,20 @@ function Get-Doctor {
     $info.net = [ordered]@{ pypi = (Test-Port 'pypi.org'); wheels = (Test-Port 'files.pythonhosted.org'); pytorch = (Test-Port 'download.pytorch.org'); hf = (Test-Port 'huggingface.co'); github = (Test-Port 'github.com') }
     $info.admin_channel = (Test-Path $Inbox)
     $info.tar = Test-Path $Tar
+    # can this logon (over SSH: a service session, not the desktop) reach the GPU at all? asked of the driver directly,
+    # so it is known before any torch download
+    $info.cuda_init = $null; $info.cuda_devices = 0
+    if ($gpus.Count) {
+        try {
+            if (-not ('SiitecAgent.Cuda' -as [type])) {
+                Add-Type -Namespace SiitecAgent -Name Cuda -MemberDefinition '[DllImport("nvcuda.dll")] public static extern int cuInit(uint flags); [DllImport("nvcuda.dll")] public static extern int cuDeviceGetCount(out int count);'
+            }
+            $info.cuda_init = [SiitecAgent.Cuda]::cuInit(0)
+            $n = 0
+            if ($info.cuda_init -eq 0) { [void][SiitecAgent.Cuda]::cuDeviceGetCount([ref]$n) }
+            $info.cuda_devices = $n
+        } catch { $info.cuda_init = -1 }
+    }
     $info
 }
 
@@ -180,6 +196,13 @@ function Start-Job2 {
         $env:PATH = (Join-Path $envDir 'Scripts') + ';' + $env:PATH
     }
     $cmd = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Cmd64))
+    # cmd's "not recognized" is localized and its exit code varies, so check the program before starting it
+    $first = ($cmd.Trim() -split '\s+', 2)[0].Trim('"')
+    $builtin = 'cd', 'chdir', 'set', 'echo', 'call', 'if', 'for', 'pushd', 'popd', 'dir', 'copy', 'type', 'start', 'mkdir', 'md', 'del', 'move', 'ren', 'cls', 'exit'
+    if ($builtin -notcontains $first.ToLower() -and -not (Test-Path (Join-Path $work $first)) -and -not (Get-Command $first -ErrorAction SilentlyContinue)) {
+        Out-Line "@@NOTFOUND $first"
+        exit 9009
+    }
     $status = Join-Path $jd 'status.json'
     Write-Json $status ([ordered]@{ id = $Id; cmd = $cmd; env = $EnvId; state = 'running'; started = (Get-Date).ToString('s') })
     $code = Invoke-Streamed $cmd $work (Join-Path $jd 'log.txt') (Join-Path $jd 'pid.txt')
@@ -238,9 +261,10 @@ try {
         }
         'request' {
             if (-not (Test-Path $Inbox)) { throw 'the friend window has no request inbox (old version or not installed)' }
-            $fix, $text = $Arg -split ':', 2
-            Write-Json (Join-Path $Inbox "$Id.json") ([ordered]@{ id = $Id; fix = $fix; text = $text; at = (Get-Date).ToString('s') })
-            Out-Line "request $Id sent: $fix"
+            $text = ''
+            if ($Text64) { $text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Text64)) }
+            Write-Json (Join-Path $Inbox "$Id.json") ([ordered]@{ id = $Id; fix = $Arg; text = $text; at = (Get-Date).ToString('s') })
+            Out-Line "request $Id sent: $Arg"
         }
         'request-result' {
             $r = Join-Path $Results "$Id.json"

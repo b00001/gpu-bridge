@@ -64,6 +64,8 @@ $AdminFixes = [ordered]@{
 
 Add-Type -Namespace SiitecBridge -Name Power -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint esFlags);'
 $script:Awake = $false
+$script:SeenTicks = 0
+$script:IdleTicks = 0
 $script:InRequest = $false
 
 # ---------- machine state ----------
@@ -444,7 +446,9 @@ function Update-View([switch]$Logins) {
     if ($ip) { $values['Tailscale IP'].Text = $ip } else { $values['Tailscale IP'].Text = 'ไม่มี / ยังไม่ได้ sign in Tailscale' }
     $values['GPU'].Text = Get-GpuText
     if ($u) { $values['user ของทีม'].Text = "$User (ไม่ใช่ admin)" } else { $values['user ของทีม'].Text = '-' }
-    Set-KeepAwake ($procs.Count -gt 0)
+    # only a session that lasts three ticks (about 15 s) counts, so the team's quick health checks do not flip it
+    if ($procs.Count) { $script:SeenTicks++; $script:IdleTicks = 0 } else { $script:IdleTicks++; $script:SeenTicks = 0 }
+    if ($script:SeenTicks -ge 3) { Set-KeepAwake $true } elseif ($script:IdleTicks -ge 3) { Set-KeepAwake $false }
     if ($script:Awake) { $values['กันเครื่องหลับ'].Text = 'เปิดอยู่ (ทีมกำลังใช้เครื่อง)' } else { $values['กันเครื่องหลับ'].Text = 'ปิด (เปิดเองเมื่อทีมใช้เครื่อง)' }
     $btnCopy.Enabled = [bool]$ip
     $btn['หยุดชั่วคราว'].Enabled = [bool]($state -and $u -and $u.Enabled)

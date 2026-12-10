@@ -156,14 +156,17 @@ def ensure_agent(m):
     _ready.add(m)
 
 
-def agent(m, action, on_line=print, id="", env="", cmd="", arg=""):
+def agent(m, action, on_line=print, id="", env="", cmd="", arg="", text=""):
     ensure_agent(m)
     args = ["-Action", action]
     for flag, v in (("-Id", id), ("-EnvId", env), ("-Arg", arg)):
         if v:
             args += [flag, v]
+    # free text goes base64: over SSH the remote login shell is cmd.exe, which splits arguments on spaces
     if cmd:
         args += ["-Cmd64", base64.b64encode(cmd.encode("utf-8")).decode()]
+    if text:
+        args += ["-Text64", base64.b64encode(text.encode("utf-8")).decode()]
     if m.local:
         full = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(AGENT), "-Root", str(LOCAL_ROOT)] + args
     else:
@@ -374,6 +377,8 @@ def doctor(m, lock=None, on_line=print):
             add("warn", f"VRAM ถูกใช้อยู่ {g['mem_used']} MB (เหลือ {free} MB) โดย {names}", "vram")
         if g["temp"] >= 85:
             add("warn", f"GPU ร้อน {g['temp']}°C", None)
+    if d["gpus"] and (d.get("cuda_init") != 0 or not d.get("cuda_devices")):
+        add("error", f"user นี้ใช้ CUDA ไม่ได้ (cuInit = {d.get('cuda_init')}): งาน GPU จะรันบน CPU แทน", None)
     if d["disk_free_gb"] < 5:
         add("error", f"ดิสก์เหลือ {d['disk_free_gb']} GB", "clean")
     elif d["disk_free_gb"] < 15:
@@ -446,6 +451,9 @@ def run_job(m, folder, command, pull="out", lock=None, on_line=print, on_issue=l
         watch.add("error", "env ยังไม่ได้สร้างบนเครื่องนี้", "env-sync")
     if r.error:
         watch.add("error", r.error, None)
+    missing = next((f[9:] for f in r.flags if f.startswith("NOTFOUND ")), None)
+    if missing:   # checked by the agent before starting, whatever language Windows prints errors in
+        watch.add("error", f"ไม่พบโปรแกรม '{missing}' บนเครื่องนี้: ตรวจชื่อคำสั่ง หรือซิงก์ env", "env-sync")
     if "KILLED" in r.flags:
         watch.add("warn", "งานถูกหยุดกลางทาง", None)
     else:
@@ -471,7 +479,7 @@ def request_admin(m, fix, text="", on_line=print, wait=900):
     if m.local:
         raise BridgeError("เครื่องนี้คือเครื่องเรา: งานที่ต้องใช้ admin ให้ทำเองบนเครื่องนี้")
     rid = uuid.uuid4().hex[:10]
-    r = agent(m, "request", on_line, id=rid, arg=f"{fix}:{text}")
+    r = agent(m, "request", on_line, id=rid, arg=fix, text=text)
     if r.code != 0:
         raise BridgeError(r.error or "ส่งคำขอไม่สำเร็จ")
     on_line(f"ส่งคำขอ '{ADMIN_FIXES.get(fix, fix)}' แล้ว รอเพื่อนกดอนุมัติบนหน้าต่างของเขา...")
