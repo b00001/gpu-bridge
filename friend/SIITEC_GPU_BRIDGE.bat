@@ -94,7 +94,9 @@ function Get-GpuText {
 
 function Get-BridgeProcesses {
     if ($Preview) { return @() }
-    @(Get-Process -IncludeUserName -ErrorAction SilentlyContinue | Where-Object { $_.UserName -like "*\$User" })
+    # by name while the account exists; by SID after it was deleted (Windows then shows the bare SID)
+    $sids = @(Get-CimInstance Win32_UserProfile -ErrorAction SilentlyContinue | Where-Object { (Split-Path $_.LocalPath -Leaf) -match "^$User(\.|$)" } | ForEach-Object { $_.SID })
+    @(Get-Process -IncludeUserName -ErrorAction SilentlyContinue | Where-Object { $_.UserName -like "*\$User" -or ($_.UserName -and $sids -contains $_.UserName) })
 }
 
 function Get-RecentLogins {
@@ -180,6 +182,7 @@ function Install-Bridge {
             sshd_startup_before         = $(if ($svc) { "$($svc.StartType)" } else { $null })
             default_rule_enabled_before = $(if ($rule) { "$($rule.Enabled)" } else { $null })
             user_created_by_bridge      = -not (Get-LocalUser -Name $User -ErrorAction SilentlyContinue)
+            ssh_dir_before              = (Test-Path $SshDir)
             installed_at                = (Get-Date).ToString('s')
         }
         Save-BridgeState $state
@@ -278,7 +281,7 @@ function Uninstall-Bridge {
         Step "โฟลเดอร์ C:\Users\$User" {
             # the profile left behind by our user: its folder is ...\siitec and its account no longer exists
             $known = @(Get-LocalUser | ForEach-Object { $_.SID.Value })
-            $profs = @(Get-CimInstance Win32_UserProfile | Where-Object { (Split-Path $_.LocalPath -Leaf) -eq $User -and $known -notcontains $_.SID })
+            $profs = @(Get-CimInstance Win32_UserProfile | Where-Object { (Split-Path $_.LocalPath -Leaf) -match "^$User(\.|$)" -and $known -notcontains $_.SID })
             foreach ($p in $profs) {
                 for ($i = 1; ; $i++) {
                     try { $p | Remove-CimInstance -ErrorAction Stop; break }
@@ -301,6 +304,8 @@ function Uninstall-Bridge {
                 Invoke-Waiting { param($n) Remove-WindowsCapability -Online -Name $n | Out-Null } $cap.Name 'ถอน OpenSSH Server'
             }
         }
+        # its host keys, config and logs: OpenSSH leaves them behind, and they did not exist before we installed it
+        if ($state.ssh_dir_before -ne $true) { Step $SshDir { if (Test-Path $SshDir) { Remove-Item $SshDir -Recurse -Force -ErrorAction Stop } } }
     } elseif ($state.sshd_startup_before) {
         Step 'OpenSSH Server เดิม' { Set-Service sshd -StartupType $state.sshd_startup_before; Restart-Service sshd -ErrorAction SilentlyContinue }
     }
