@@ -106,11 +106,14 @@ function Get-Doctor {
         if ($head -match 'CUDA (?:UMD )?Version:\s*([\d.]+)') { $cuda = $Matches[1] }
     }
     $info.gpus = $gpus; $info.gpu_procs = $procs; $info.cuda = $cuda
-    $drive = Get-PSDrive ((Resolve-Path $Root).Path.Substring(0, 1))
-    $info.disk_free_gb = [math]::Round($drive.Free / 1GB, 1)
-    $os = Get-CimInstance Win32_OperatingSystem
-    $info.ram_total_gb = [math]::Round($os.TotalVisibleMemorySize / 1MB, 1)
-    $info.ram_free_gb = [math]::Round($os.FreePhysicalMemory / 1MB, 1)
+    # Get-PSDrive leaves Free empty for some logons; DriveInfo asks the volume directly
+    $drive = New-Object IO.DriveInfo ((Resolve-Path $Root).Path.Substring(0, 1))
+    $info.disk_free_gb = [math]::Round($drive.AvailableFreeSpace / 1GB, 1)
+    # not WMI: over SSH 'siitec' has a network logon, and WMI refuses non-admin network logons
+    Add-Type -AssemblyName Microsoft.VisualBasic
+    $ci = New-Object Microsoft.VisualBasic.Devices.ComputerInfo
+    $info.ram_total_gb = [math]::Round($ci.TotalPhysicalMemory / 1GB, 1)
+    $info.ram_free_gb = [math]::Round($ci.AvailablePhysicalMemory / 1GB, 1)
     $info.uv = Test-Path $Uv
     $envs = @()
     foreach ($d in Get-ChildItem (Join-Path $Root 'envs') -Directory) {
@@ -153,8 +156,22 @@ function Sync-Env {
     Install-Uv
     if (-not (Test-Path $py)) {
         Out-Line "Python $Arg ..."
-        if ((Invoke-Streamed "`"$Uv`" python install $Arg") -ne 0) { throw "uv could not install Python $Arg" }
-        if ((Invoke-Streamed "`"$Uv`" venv `"$envDir`" --python $Arg") -ne 0) { throw 'uv venv failed' }
+        $code = Invoke-Streamed "`"$Uv`" python install $Arg"
+        # uv then links cpython-3.13 -> cpython-3.13.7; under sshd Windows refuses links a non-admin made (os error 448).
+        # The interpreter itself is fine, so use its real folder and never the link
+        $base = Get-ChildItem $env:UV_PYTHON_INSTALL_DIR -Directory -Filter "cpython-$Arg-*" -ErrorAction SilentlyContinue |
+            Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
+            ForEach-Object { Join-Path $_.FullName 'python.exe' } | Where-Object { Test-Path $_ } | Select-Object -First 1
+        if (-not $base) { throw "uv could not install Python $Arg (exit $code)" }
+        if ($code -ne 0) { Out-Line "(the error above is only uv's version link; Python $Arg is installed and used directly)" }
+        # drop the links (rmdir removes a link, never what it points to) so the venv records the real folder
+        Get-ChildItem $env:UV_PYTHON_INSTALL_DIR -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint } |
+            ForEach-Object { cmd /d /c "rmdir `"$($_.FullName)`"" | Out-Null }
+        if ((Invoke-Streamed "`"$Uv`" venv `"$envDir`" --python `"$base`"") -ne 0) { throw 'uv venv failed' }
+        $cfg = Join-Path $envDir 'pyvenv.cfg'
+        $home_ = Split-Path $base
+        [IO.File]::WriteAllText($cfg, (((Get-Content $cfg) | ForEach-Object { if ($_ -like 'home = *') { "home = $home_" } else { $_ } }) -join "`r`n") + "`r`n")
     }
     Out-Line 'packages ...'
     if ((Invoke-Streamed "`"$Uv`" pip install --python `"$py`" -r `"$lock`"") -ne 0) { throw 'package install failed' }
@@ -214,6 +231,42 @@ function Start-Job2 {
     exit $code
 }
 
+# the process and everything it started. Not taskkill /T: under SSH it answers "Access denied" (it asks WMI),
+# while a Toolhelp snapshot needs no rights. Processes of other users cannot be stopped by 'siitec' anyway
+function Stop-Tree([int]$RootPid) {
+    if (-not ('SiitecAgent.Procs' -as [type])) {
+        Add-Type -Namespace SiitecAgent -Name Procs -MemberDefinition @'
+[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+public struct PE { public uint dwSize, cntUsage, th32ProcessID; public IntPtr th32DefaultHeapID; public uint th32ModuleID, cntThreads, th32ParentProcessID; public int pcPriClassBase; public uint dwFlags; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string szExeFile; }
+[DllImport("kernel32.dll")] static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint pid);
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool Process32FirstW(IntPtr h, ref PE e);
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool Process32NextW(IntPtr h, ref PE e);
+[DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+public static uint[][] Pairs() {
+    var l = new System.Collections.Generic.List<uint[]>();
+    IntPtr h = CreateToolhelp32Snapshot(2, 0);
+    PE e = new PE(); e.dwSize = (uint)Marshal.SizeOf(typeof(PE));
+    if (Process32FirstW(h, ref e)) { do { l.Add(new uint[] { e.th32ProcessID, e.th32ParentProcessID }); } while (Process32NextW(h, ref e)); }
+    CloseHandle(h);
+    return l.ToArray();
+}
+'@
+    }
+    $pairs = [SiitecAgent.Procs]::Pairs()
+    $start = (Get-Process -Id $RootPid -ErrorAction SilentlyContinue).StartTime
+    $tree = @($RootPid); $i = 0
+    while ($i -lt $tree.Count) {
+        $p = $tree[$i++]
+        foreach ($c in $pairs | Where-Object { $_[1] -eq $p -and $_[0] -ne $p }) {
+            $cp = Get-Process -Id $c[0] -ErrorAction SilentlyContinue
+            # a reused PID would have started before its "parent"
+            if ($cp -and (-not $start -or -not $cp.StartTime -or $cp.StartTime -ge $start)) { $tree += [int]$c[0] }
+        }
+    }
+    [array]::Reverse($tree)
+    foreach ($p in $tree) { Stop-Process -Id $p -Force -ErrorAction SilentlyContinue }
+}
+
 function Stop-Jobs {
     $dirs = @(Get-ChildItem (Join-Path $Root 'jobs') -Directory)
     if ($Id) { $dirs = @($dirs | Where-Object { $_.Name -eq $Id }) }
@@ -223,7 +276,7 @@ function Stop-Jobs {
             $status = Join-Path $d.FullName 'status.json'
             $s = Read-Json $status
             if ($s) { $s.state = 'killed'; Write-Json $status $s }
-            & taskkill /T /F /PID ([IO.File]::ReadAllText($pf)) 2>&1 | Out-Null
+            Stop-Tree ([int][IO.File]::ReadAllText($pf).Trim())
             Out-Line "stopped job $($d.Name)"
         }
     }
