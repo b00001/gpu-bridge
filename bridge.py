@@ -33,7 +33,7 @@ def ssh(*cmd, check=True, interactive=False):
     args = [tool("ssh")] + (["-t"] if interactive else ["-o", "BatchMode=yes"]) + [HOST] + list(cmd)
     r = subprocess.run(args)
     if check and r.returncode != 0:
-        sys.exit(f"remote command failed ({r.returncode}): {' '.join(cmd)}")
+        sys.exit(f"remote command failed ({r.returncode})" + ("" if "-EncodedCommand" in cmd else f": {' '.join(cmd)}"))
     return r.returncode
 
 

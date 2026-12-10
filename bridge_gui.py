@@ -33,6 +33,15 @@ def pythonw():
     return str(w if w.exists() else exe)
 
 
+def console_python():
+    # the shortcut starts pythonw (Store Python runs it as pythonw3.13.exe); bridge.py runs under the console python
+    exe = Path(sys.executable)
+    for name in ("python.exe", exe.name.replace("pythonw", "python")):
+        if exe.with_name(name).exists():
+            return str(exe.with_name(name))
+    return shutil.which("python") or str(exe)
+
+
 def install_shortcuts():
     # Windows resolves the folders (the Desktop is often redirected into OneDrive under a localized name), and
     # WScript.Shell silently fails to save into a non-ASCII path, so each link is saved under %TEMP% and moved
@@ -161,7 +170,7 @@ class App:
             return
         self.save()
         self.write(f"\n$ bridge {' '.join(args)}\n")
-        self.proc = subprocess.Popen([sys.executable.replace("pythonw.exe", "python.exe"), "-u", str(HERE / "bridge.py"), *args],
+        self.proc = subprocess.Popen([console_python(), "-u", str(HERE / "bridge.py"), *args],
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                      env=self.env(), creationflags=NO_WINDOW)
         self.after = after
@@ -202,7 +211,7 @@ class App:
     def stop(self):
         if self.proc:
             self.proc.kill()
-            self.write("หยุดแล้ว (งานบนเครื่องเพื่อนจะหยุดตามเมื่อการเชื่อมต่อหลุด)\n")
+            self.write("หยุดฝั่งเราแล้ว ถ้างานบนเครื่องเพื่อนยังค้างอยู่ ให้เพื่อนกด 'หยุดชั่วคราว' หรือรอจนจบ\n")
 
     def ping(self):
         if not self.ip.get().strip():

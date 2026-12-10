@@ -17,6 +17,8 @@ exit /b
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 [Windows.Forms.Application]::EnableVisualStyles()
+# the window runs without a console, so a startup error would otherwise vanish without a trace
+trap { [Windows.Forms.MessageBox]::Show("SIITec GPU Bridge เปิดไม่ได้:`n`n$($_.Exception.Message)", 'ผิดพลาด', 'OK', 'Error') | Out-Null; break }
 
 $User      = 'siitec'
 $PubKey    = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICXuxx7IlClNEVbwzRBoTWZ2LuFfMZZQhyzOTIcsfB+B siitec-bridge'
