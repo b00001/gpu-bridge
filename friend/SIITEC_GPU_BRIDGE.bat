@@ -31,6 +31,7 @@ $Config    = Join-Path $SshDir 'sshd_config'
 $KeyFile   = Join-Path $SshDir 'siitec_authorized_keys'
 $Sshd      = Join-Path $env:windir 'System32\OpenSSH\sshd.exe'
 $RuleName  = 'siitec-bridge-ssh'
+$HiddenUsers = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList'
 $DefRule   = 'OpenSSH-Server-In-TCP'
 $Links     = @('CommonPrograms', 'CommonDesktopDirectory' | ForEach-Object { Join-Path ([Environment]::GetFolderPath($_)) 'SIITec GPU Bridge.lnk' })
 $Utf8      = New-Object Text.UTF8Encoding $false
@@ -159,7 +160,7 @@ function New-Shortcuts {
 function Install-Bridge {
     $msg = "สิ่งที่จะเปลี่ยนบนเครื่องนี้ (ปุ่ม 'ถอนการติดตั้ง' คืนค่าได้ทั้งหมด):`n`n" +
            "1. ติดตั้ง OpenSSH Server ของ Windows และตั้งให้เปิดเองตอนเปิดเครื่อง`n" +
-           "2. สร้าง user ธรรมดาชื่อ '$User' ไม่มีสิทธิ์ admin รหัสผ่านสุ่มที่ไม่มีใครรู้`n   เข้าได้ด้วยกุญแจ SSH ของทีมเท่านั้น เปิดไฟล์ส่วนตัวของคุณไม่ได้`n" +
+           "2. สร้าง user ธรรมดาชื่อ '$User' ไม่มีสิทธิ์ admin รหัสผ่านสุ่มที่ไม่มีใครรู้`n   เข้าได้ด้วยกุญแจ SSH ของทีมเท่านั้น เปิดไฟล์ส่วนตัวของคุณไม่ได้ และไม่ขึ้นที่หน้า sign in`n" +
            "3. firewall รับ SSH เฉพาะจากเครือข่าย Tailscale ไม่เปิดออกอินเทอร์เน็ต`n" +
            "4. ติดตั้งโปรแกรมนี้ไว้ที่ $StateDir พร้อม shortcut บน Desktop และ Start Menu`n" +
            "5. เปิดช่องให้ทีมส่งคำขอที่ต้องใช้ admin (เช่น ลง Visual C++ Runtime) ทุกคำขอต้องให้คุณกดอนุมัติเอง`n`nเริ่มเลยไหม?"
@@ -216,6 +217,10 @@ function Install-Bridge {
     }
     Enable-LocalUser -Name $User
     try { Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $User } catch { }
+    # keep the account off the sign-in screen: nobody signs in there and its password is unknown.
+    # (New-Item -Force would wipe an existing key's values, so create the key only when it is missing)
+    if (-not (Test-Path $HiddenUsers)) { New-Item $HiddenUsers -Force | Out-Null }
+    Set-ItemProperty $HiddenUsers -Name $User -Value 0 -Type DWord
 
     # this folder holds the program the shortcuts run elevated: admins write, everyone else only reads
     icacls $StateDir /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
@@ -278,6 +283,7 @@ function Uninstall-Bridge {
     Get-BridgeProcesses | Stop-Process -Force -ErrorAction SilentlyContinue
     if ($state.user_created_by_bridge) {
         Step "user '$User'" { if (Get-LocalUser -Name $User -ErrorAction SilentlyContinue) { Remove-LocalUser -Name $User -ErrorAction Stop } }
+        Step 'การซ่อนจากหน้า sign in' { Remove-ItemProperty $HiddenUsers -Name $User -ErrorAction SilentlyContinue }
         Step "โฟลเดอร์ C:\Users\$User" {
             # the profile left behind by our user: its folder is ...\siitec and its account no longer exists
             $known = @(Get-LocalUser | ForEach-Object { $_.SID.Value })
