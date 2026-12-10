@@ -35,6 +35,36 @@ $DefRule   = 'OpenSSH-Server-In-TCP'
 $Links     = @('CommonPrograms', 'CommonDesktopDirectory' | ForEach-Object { Join-Path ([Environment]::GetFolderPath($_)) 'SIITec GPU Bridge.lnk' })
 $Utf8      = New-Object Text.UTF8Encoding $false
 $Preview   = $env:BRIDGE_PREVIEW -eq '1'
+# team requests: 'siitec' may only drop files into Inbox; answers go to Results, which it can read but not write
+$Inbox     = Join-Path $StateDir 'inbox'
+$Results   = Join-Path $StateDir 'results'
+
+# the only admin actions the team can ask for; each one runs only after the friend presses approve
+$AdminFixes = [ordered]@{
+    vcredist  = @{ title = 'ลง Visual C++ Runtime ของ Microsoft'
+                   why   = 'โปรแกรม Python บางตัว (เช่น torch) ต้องใช้ ถ้าไม่มีจะขึ้น "DLL load failed"'
+                   code  = { param($dir)
+                       $exe = Join-Path $dir 'vc_redist.x64.exe'
+                       [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+                       Invoke-WebRequest -UseBasicParsing 'https://aka.ms/vs/17/release/vc_redist.x64.exe' -OutFile $exe
+                       $p = Start-Process $exe -ArgumentList '/install', '/quiet', '/norestart' -Wait -PassThru
+                       Remove-Item $exe
+                       "vc_redist exit code $($p.ExitCode)" } }
+    longpaths = @{ title = 'เปิดให้ Windows รับ path ยาวเกิน 260 ตัวอักษร'
+                   why   = 'แพ็กเกจบางตัวมีชื่อไฟล์ยาว ติดตั้งไม่ได้ถ้าไม่เปิด'
+                   code  = { param($dir)
+                       Set-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name LongPathsEnabled -Value 1 -Type DWord
+                       'LongPathsEnabled = 1' } }
+    driver    = @{ title = 'เปิดหน้าดาวน์โหลดไดรเวอร์ NVIDIA'
+                   why   = 'ไดรเวอร์การ์ดจอเก่าเกินกว่าที่ torch ต้องใช้ ดาวน์โหลดรุ่นล่าสุด ติดตั้ง แล้วรีสตาร์ตเครื่อง'
+                   code  = { param($dir)
+                       Start-Process explorer.exe 'https://www.nvidia.com/Download/index.aspx'
+                       'opened the NVIDIA driver page' } }
+}
+
+Add-Type -Namespace SiitecBridge -Name Power -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint esFlags);'
+$script:Awake = $false
+$script:InRequest = $false
 
 # ---------- machine state ----------
 
@@ -104,7 +134,8 @@ function Install-Bridge {
            "1. ติดตั้ง OpenSSH Server ของ Windows และตั้งให้เปิดเองตอนเปิดเครื่อง`n" +
            "2. สร้าง user ธรรมดาชื่อ '$User' ไม่มีสิทธิ์ admin รหัสผ่านสุ่มที่ไม่มีใครรู้`n   เข้าได้ด้วยกุญแจ SSH ของทีมเท่านั้น เปิดไฟล์ส่วนตัวของคุณไม่ได้`n" +
            "3. firewall รับ SSH เฉพาะจากเครือข่าย Tailscale ไม่เปิดออกอินเทอร์เน็ต`n" +
-           "4. ติดตั้งโปรแกรมนี้ไว้ที่ $StateDir พร้อม shortcut บน Desktop และ Start Menu`n`nเริ่มเลยไหม?"
+           "4. ติดตั้งโปรแกรมนี้ไว้ที่ $StateDir พร้อม shortcut บน Desktop และ Start Menu`n" +
+           "5. เปิดช่องให้ทีมส่งคำขอที่ต้องใช้ admin (เช่น ลง Visual C++ Runtime) ทุกคำขอต้องให้คุณกดอนุมัติเอง`n`nเริ่มเลยไหม?"
     if ([Windows.Forms.MessageBox]::Show($msg, 'ติดตั้ง SIITec GPU Bridge', 'YesNo', 'Question') -ne 'Yes') { return }
 
     $ip = Get-TailscaleIp
@@ -147,6 +178,11 @@ function Install-Bridge {
     }
     Enable-LocalUser -Name $User
     try { Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $User } catch { }
+
+    # this folder holds the program the shortcuts run elevated: admins write, everyone else only reads
+    icacls $StateDir /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+    New-Item -ItemType Directory -Force $Inbox, $Results | Out-Null
+    icacls $Inbox /grant "${User}:(OI)(CI)M" | Out-Null
 
     [IO.File]::WriteAllText($KeyFile, "$PubKey`n", $Utf8)
     icacls $KeyFile /inheritance:r /grant '*S-1-5-32-544:F' '*S-1-5-18:F' | Out-Null
@@ -220,6 +256,124 @@ function Uninstall-Bridge {
     Add-Log 'ถอนการติดตั้งเรียบร้อย ทุกอย่างกลับเป็นเหมือนก่อนติดตั้ง'
 }
 
+# ---------- requests from the team, keep-awake, report ----------
+
+function Show-Request([string]$Title, [string]$Why, [string]$Body, [bool]$Ask) {
+    $f = New-Object Windows.Forms.Form -Property @{ Text = 'ทีมขอความช่วยเหลือ (SIITec GPU Bridge)'; Size = '640,500'; StartPosition = 'CenterScreen'
+        TopMost = $true; Font = $font; FormBorderStyle = 'FixedDialog'; MaximizeBox = $false; MinimizeBox = $false }
+    $g = New-Object Windows.Forms.TableLayoutPanel -Property @{ Dock = 'Fill'; ColumnCount = 1; RowCount = 4; Padding = '12,12,12,12' }
+    foreach ($h in 'AutoSize', 'AutoSize', 'Percent', 'AutoSize') {
+        if ($h -eq 'Percent') { $rs = New-Object Windows.Forms.RowStyle -ArgumentList 'Percent', 100 } else { $rs = New-Object Windows.Forms.RowStyle -ArgumentList 'AutoSize' }
+        $null = $g.RowStyles.Add($rs)
+    }
+    $f.Controls.Add($g)
+    $g.Controls.Add((New-Object Windows.Forms.Label -Property @{ Text = $Title; AutoSize = $true; Font = $bold; Margin = '0,0,0,6' }), 0, 0)
+    $g.Controls.Add((New-Object Windows.Forms.Label -Property @{ Text = $Why; AutoSize = $true; MaximumSize = '590,0'; Margin = '0,0,0,8' }), 0, 1)
+    $Body = (($Body -split "`r?`n") | ForEach-Object { $_.Trim() }) -join "`r`n"
+    $tb = New-Object Windows.Forms.TextBox -Property @{ Text = $Body; Multiline = $true; ReadOnly = $true; ScrollBars = 'Both'; WordWrap = $false
+        Dock = 'Fill'; Font = (New-Object Drawing.Font('Consolas', 9.5)); BackColor = 'White'; TabStop = $false }
+    $g.Controls.Add($tb, 0, 2)
+    $row = New-Object Windows.Forms.FlowLayoutPanel -Property @{ Dock = 'Fill'; AutoSize = $true; FlowDirection = 'RightToLeft'; Margin = '0,10,0,0' }
+    if ($Ask) {
+        $no = New-Object Windows.Forms.Button -Property @{ Text = 'ปฏิเสธ'; AutoSize = $true; DialogResult = 'Cancel'; Padding = '10,2,10,2' }
+        $yes = New-Object Windows.Forms.Button -Property @{ Text = 'อนุมัติและรัน'; AutoSize = $true; DialogResult = 'OK'; Padding = '10,2,10,2'; Margin = '0,0,8,0' }
+        $row.Controls.AddRange(@($no, $yes))
+        $f.CancelButton = $no
+    } else {
+        $ok = New-Object Windows.Forms.Button -Property @{ Text = 'รับทราบ'; AutoSize = $true; DialogResult = 'OK'; Padding = '10,2,10,2' }
+        $row.Controls.Add($ok)
+    }
+    $g.Controls.Add($row, 0, 3)
+    # nothing preselected, and Enter means deny
+    $f.Add_Shown({ $tb.SelectionLength = 0; if ($f.CancelButton) { $f.CancelButton.Focus() } })
+    if ($Preview -and $env:BRIDGE_PREVIEW_DIALOG_PNG) {
+        $f.Add_Shown({ $f.Refresh(); $bmp = New-Object Drawing.Bitmap $f.Width, $f.Height
+            $f.DrawToBitmap($bmp, (New-Object Drawing.Rectangle 0, 0, $f.Width, $f.Height)); $bmp.Save($env:BRIDGE_PREVIEW_DIALOG_PNG); $f.Close() })
+    }
+    $f.ShowDialog()
+}
+
+function Invoke-Request($req) {
+    $form.WindowState = 'Normal'
+    $form.Activate()
+    if ($req.fix -eq 'message') {
+        $text = "$($req.text)"
+        if ($text.Length -gt 500) { $text = $text.Substring(0, 500) }
+        Add-Log "ทีมส่งข้อความ: $text"
+        Show-Request 'ข้อความจากทีม' 'ทีมส่งข้อความนี้มา ไม่มีอะไรรันบนเครื่องคุณ' $text $false | Out-Null
+        return [ordered]@{ state = 'seen' }
+    }
+    $fix = $AdminFixes[[string]$req.fix]
+    if (-not $fix) { Add-Log "ไม่รับคำขอที่ไม่รู้จัก: $($req.fix)"; return [ordered]@{ state = 'unknown' } }
+    $why = "$($fix.why)`n`nถ้ากดอนุมัติ โปรแกรมนี้จะรันโค้ดด้านล่างด้วยสิทธิ์ admin โค้ดนี้ฝังอยู่ในโปรแกรมของคุณเอง ทีมแก้ไม่ได้:"
+    if ((Show-Request "ทีมขอ: $($fix.title)" $why $fix.code.ToString().Trim() $true) -ne 'OK') {
+        Add-Log "ปฏิเสธคำขอ: $($fix.title)"
+        return [ordered]@{ state = 'denied' }
+    }
+    Add-Log "อนุมัติ: $($fix.title) กำลังทำ..."
+    $tmp = Join-Path $StateDir 'run'
+    New-Item -ItemType Directory -Force $tmp | Out-Null
+    try {
+        $out = (Invoke-Waiting $fix.code $tmp) -join "`n"
+        Add-Log "เสร็จ: $out"
+        [ordered]@{ state = 'done'; output = $out }
+    } catch {
+        Add-Log "ทำไม่สำเร็จ: $($_.Exception.Message)"
+        [ordered]@{ state = 'failed'; output = $_.Exception.Message }
+    }
+}
+
+function Receive-Requests {
+    if ($Preview -or $script:InRequest -or -not (Test-Path $Inbox)) { return }
+    $script:InRequest = $true
+    try {
+        foreach ($f in @(Get-ChildItem $Inbox -Filter '*.json' -File)) {
+            # read once, then delete: what is shown and acted on is exactly what was read
+            $raw = [IO.File]::ReadAllText($f.FullName, $Utf8)
+            Remove-Item -LiteralPath $f.FullName -Force
+            try { $req = $raw | ConvertFrom-Json } catch { continue }
+            $id = [string]$req.id
+            if ($id -notmatch '^[0-9a-f]{10}$') { continue }
+            $answer = Join-Path $Results "$id.json"
+            if (Test-Path $answer) { continue }
+            $res = Invoke-Request $req
+            $res.at = (Get-Date).ToString('s')
+            [IO.File]::WriteAllText($answer, ($res | ConvertTo-Json -Compress), $Utf8)
+        }
+    } finally { $script:InRequest = $false }
+}
+
+function Set-KeepAwake([bool]$On) {
+    if ($script:Awake -eq $On) { return }
+    # ES_CONTINUOUS | ES_SYSTEM_REQUIRED while the team works, ES_CONTINUOUS alone to let the machine sleep again
+    if ($On) { $flags = [uint32]2147483649 } else { $flags = [uint32]2147483648 }
+    [void][SiitecBridge.Power]::SetThreadExecutionState($flags)
+    $script:Awake = $On
+    if ($On) { Add-Log 'ทีมกำลังใช้เครื่อง: กันเครื่องหลับไว้จนกว่าจะเสร็จ' } else { Add-Log 'ทีมใช้เสร็จแล้ว: เครื่องหลับได้ตามปกติ' }
+}
+
+function Copy-Report {
+    $ErrorActionPreference = 'Continue'
+    $ts = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
+    $lines = @("SIITec GPU Bridge report $(Get-Date -Format s) $env:COMPUTERNAME", "Tailscale IP: $(Get-TailscaleIp)")
+    if (Test-Path $ts) { $lines += @(& $ts status 2>$null | Select-Object -First 8) } else { $lines += 'Tailscale: not installed' }
+    $svc = Get-Service sshd -ErrorAction SilentlyContinue
+    if ($svc) { $lines += "sshd: $($svc.Status) / $($svc.StartType)" } else { $lines += 'sshd: not installed' }
+    $u = Get-LocalUser -Name $User -ErrorAction SilentlyContinue
+    if ($u) { $lines += "user ${User}: enabled=$($u.Enabled)" } else { $lines += "user ${User}: missing" }
+    $r = Get-NetFirewallRule -Name $RuleName -ErrorAction SilentlyContinue
+    if ($r) { $lines += "firewall rule: enabled=$($r.Enabled)" } else { $lines += 'firewall rule: missing' }
+    $lines += "GPU: $(Get-GpuText)"
+    $lines += ('disk C: free {0:N1} GB' -f ((Get-PSDrive C).Free / 1GB))
+    $lines += "keep-awake: $($script:Awake) · inbox: $(Test-Path $Inbox)"
+    try {
+        $lines += @(Get-WinEvent -LogName 'OpenSSH/Operational' -MaxEvents 6 -ErrorAction Stop | ForEach-Object { '{0:dd/MM HH:mm} {1}' -f $_.TimeCreated, (($_.Message -split "`n")[0]) })
+    } catch { }
+    [Windows.Forms.Clipboard]::SetText(($lines -join "`r`n"))
+    Add-Log 'คัดลอกรายงานแล้ว'
+    [Windows.Forms.MessageBox]::Show("คัดลอกรายงานแล้ว วางในแชตส่งให้ทีมได้เลย (Ctrl+V)", 'รายงาน', 'OK', 'Information') | Out-Null
+}
+
 # ---------- window ----------
 
 $font = New-Object Drawing.Font('Leelawadee UI', 10)
@@ -242,7 +396,7 @@ $null = $st.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle -ArgumentList
 $box.Controls.Add($st)
 $values = @{}
 $row = 0
-foreach ($k in 'การเชื่อมต่อ', 'Tailscale IP', 'GPU', 'user ของทีม') {
+foreach ($k in 'การเชื่อมต่อ', 'Tailscale IP', 'GPU', 'user ของทีม', 'กันเครื่องหลับ') {
     $st.Controls.Add((New-Object Windows.Forms.Label -Property @{ Text = $k; AutoSize = $true; Margin = '0,6,16,6'; ForeColor = 'DimGray' }), 0, $row)
     $values[$k] = New-Object Windows.Forms.Label -Property @{ AutoSize = $true; Margin = '0,6,0,6'; Font = $bold }
     $st.Controls.Add($values[$k], 1, $row)
@@ -256,7 +410,7 @@ $grid.Controls.Add($box, 0, 0)
 
 $bar = New-Object Windows.Forms.FlowLayoutPanel -Property @{ Dock = 'Fill'; AutoSize = $true; Margin = '0,8,0,4' }
 $btn = @{}
-foreach ($k in 'ติดตั้ง / ตั้งค่าใหม่', 'หยุดชั่วคราว', 'เปิดใช้ต่อ', 'ถอนการติดตั้ง', 'รีเฟรช') {
+foreach ($k in 'ติดตั้ง / ตั้งค่าใหม่', 'หยุดชั่วคราว', 'เปิดใช้ต่อ', 'ถอนการติดตั้ง', 'รีเฟรช', 'คัดลอกรายงานส่งทีม') {
     $btn[$k] = New-Object Windows.Forms.Button -Property @{ Text = $k; AutoSize = $true; Padding = '8,2,8,2'; Margin = '0,0,8,0' }
     $bar.Controls.Add($btn[$k])
 }
@@ -290,6 +444,8 @@ function Update-View([switch]$Logins) {
     if ($ip) { $values['Tailscale IP'].Text = $ip } else { $values['Tailscale IP'].Text = 'ไม่มี / ยังไม่ได้ sign in Tailscale' }
     $values['GPU'].Text = Get-GpuText
     if ($u) { $values['user ของทีม'].Text = "$User (ไม่ใช่ admin)" } else { $values['user ของทีม'].Text = '-' }
+    Set-KeepAwake ($procs.Count -gt 0)
+    if ($script:Awake) { $values['กันเครื่องหลับ'].Text = 'เปิดอยู่ (ทีมกำลังใช้เครื่อง)' } else { $values['กันเครื่องหลับ'].Text = 'ปิด (เปิดเองเมื่อทีมใช้เครื่อง)' }
     $btnCopy.Enabled = [bool]$ip
     $btn['หยุดชั่วคราว'].Enabled = [bool]($state -and $u -and $u.Enabled)
     $btn['เปิดใช้ต่อ'].Enabled = [bool]($state -and $u -and -not $u.Enabled)
@@ -322,13 +478,19 @@ $btn['ถอนการติดตั้ง'].Add_Click({ Invoke-Action { Unin
 $btn['รีเฟรช'].Add_Click({ Invoke-Action { Update-View -Logins } })
 $btnCopy.Add_Click({ [Windows.Forms.Clipboard]::SetText($values['Tailscale IP'].Text); Add-Log "คัดลอก IP แล้ว: $($values['Tailscale IP'].Text)" })
 $btnShare.Add_Click({ Start-Process 'https://login.tailscale.com/admin/machines' })
+$btn['คัดลอกรายงานส่งทีม'].Add_Click({ Invoke-Action { Copy-Report } })
 
 $timer = New-Object Windows.Forms.Timer -Property @{ Interval = 5000 }
-$timer.Add_Tick({ try { Update-View } catch { } })
+$timer.Add_Tick({ try { Update-View; Receive-Requests } catch { Add-Log "ผิดพลาด: $($_.Exception.Message)" } })
 
 $form.Add_Shown({
     Update-View -Logins
     if (-not (Get-BridgeState)) { Add-Log "ยังไม่ได้ติดตั้ง กด 'ติดตั้ง / ตั้งค่าใหม่' เพื่อเริ่ม" }
+    else { Add-Log 'เปิดหน้าต่างนี้ทิ้งไว้ (ย่อได้) ระหว่างที่ทีมใช้เครื่อง เพื่อรับคำขอจากทีมและกันเครื่องหลับ' }
+    if ($Preview -and $env:BRIDGE_PREVIEW_DIALOG_PNG) {
+        $fx = $AdminFixes['vcredist']
+        Show-Request "ทีมขอ: $($fx.title)" "$($fx.why)`n`nถ้ากดอนุมัติ โปรแกรมนี้จะรันโค้ดด้านล่างด้วยสิทธิ์ admin โค้ดนี้ฝังอยู่ในโปรแกรมของคุณเอง ทีมแก้ไม่ได้:" $fx.code.ToString().Trim() $true | Out-Null
+    }
     if ($Preview -and $env:BRIDGE_PREVIEW_PNG) {
         $form.Refresh()
         $bmp = New-Object Drawing.Bitmap $form.Width, $form.Height
