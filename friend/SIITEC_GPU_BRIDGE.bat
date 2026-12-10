@@ -452,13 +452,16 @@ function Copy-Report {
 
 # ---------- window ----------
 
+$script:ChatAclApplied = $false
 function Ensure-ChatDirs([switch]$ForceCreate) {
     if (-not $ForceCreate -and -not (Get-BridgeState)) { return }
-    if (-not (Test-Path $ChatInbox) -or -not (Test-Path (Join-Path $ChatOutbox 'want'))) {
+    $missing = (-not (Test-Path $ChatInbox)) -or (-not (Test-Path (Join-Path $ChatOutbox 'want')))
+    if ($missing) {
         New-Item -ItemType Directory -Force $ChatInbox, (Join-Path $ChatInbox 'files'), $ChatOutbox, (Join-Path $ChatOutbox 'files'), (Join-Path $ChatOutbox 'want') | Out-Null
-        if (Get-LocalUser -Name $User -ErrorAction SilentlyContinue) {
-            icacls $ChatInbox /grant "${User}:(OI)(CI)M" | Out-Null
-        }
+    }
+    if (($ForceCreate -or $missing -or -not $script:ChatAclApplied) -and (Get-LocalUser -Name $User -ErrorAction SilentlyContinue)) {
+        icacls $ChatInbox /grant "${User}:(OI)(CI)M" | Out-Null
+        $script:ChatAclApplied = $true
     }
 }
 
